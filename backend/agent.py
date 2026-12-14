@@ -1,25 +1,48 @@
-"""大模型 Tool Calling 编排引擎（ReAct 循环）。
+"""大模型 Tool Calling 编排引擎（ReAct 循环 · 支持思考开关、并行工具调用与逐字流式输出）。
 
 功能职责：
 1. 启动时连接高德官方 MCP Server，自动调用 `list_tools()` 并将全部 MCP 工具转换为 OpenAI Function Calling 格式；
-2. 基于 ReAct（Reasoning + Acting）循环，让大模型自主决定何时查天气、搜景点、算路线耗时、生成专属地图；
-3. 对单次工具调用异常进行兜底捕获并回传给模型自纠错，限制最大循环轮数防止死循环；
-4. 记录每一步工具调用的名称、参数、结果摘要与耗时（trace），供终端调试与前端「Agent 调用链路」展示。
+2. 支持从 `.env` 读取 `LLM_THINKING`（默认 `disabled` 关闭深度思考大幅提速；设为 `enabled` 时自动原样回传 `reasoning_content` 避免 DeepSeek 400 报错）；
+3. 同一轮返回多个 `tool_calls` 时通过 `asyncio.gather` 并发调用高德 MCP 工具，并严格按原 `tool_call_id` 顺序回传；
+4. 模型生成最后一轮最终行程时采用流式输出（`answer_delta` 事件），前端可逐字实时渲染；
+5. 全程统计总耗时、模型轮数、工具调用次数、模型思考/生成总耗时与工具总耗时，输出到后端日志与前端时间线末尾。
 """
 
 from __future__ import annotations
 
+import asyncio
 import copy
+import inspect
 import json
+import logging
 import os
+import re
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Callable
+
+try:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore[assignment,misc]
+    ZoneInfoNotFoundError = Exception  # type: ignore[assignment,misc]
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 from backend.amap_mcp_client import AmapMCPClient
+
+logger = logging.getLogger("weekend_trip_agent")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+    )
+    logger.addHandler(_handler)
+logger.setLevel(logging.INFO)
+logger.propagate = False
 
 LLM_PLACEHOLDER_KEYS = {
     "",
@@ -32,37 +55,98 @@ LLM_PLACEHOLDER_KEYS = {
 # 单次工具返回给大模型的最大字符数，避免极端情况下撑爆上下文窗口
 MAX_TOOL_OUTPUT_CHARS = 12000
 
-DEFAULT_SYSTEM_PROMPT = """你是一位专业的「周末与亲子出行空间智能规划师」，能够熟练调用高德地图官方工具为用户提供真实、可靠、轻松的出行方案。
+# 匹配高德专属地图 / 客户端跳转 URI（amapuri://...）
+AMAP_URI_PATTERN = re.compile(r"amapuri://[^\s\"'`<>)\]]+", re.IGNORECASE)
+AMAP_MD_LINK_PATTERN = re.compile(
+    r"\[([^\]]*)\]\(\s*amapuri://[^\s)]*\s*\)", re.IGNORECASE
+)
+AMAP_CODE_URI_PATTERN = re.compile(r"`\s*amapuri://[^`]*`", re.IGNORECASE)
+AMAP_ANGLE_URI_PATTERN = re.compile(r"<\s*amapuri://[^>]*>", re.IGNORECASE)
 
-在规划行程时，请严格遵循以下工作流（ReAct 思考与工具调用规范）：
+WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
-1. 【第一步：先查目的地天气】
-   - 首先调用天气查询工具（如 `maps_weather`）获取目的地城市的天气实况与未来预报。
-   - 根据晴雨、气温情况判断策略：晴好天气以「室外公园/自然景区/乐园」为主方案，雨天或高温严寒以「室内科技馆/博物馆/海洋馆/商场亲子乐园」为主方案，同时构思好另一套天气备选方案。
 
-2. 【第二步：搜索候选景点与配套点位】
-   - 调用 POI 搜索工具（如关键词搜索 `maps_text_search`、周边搜索 `maps_around_search` 或详情查询 `maps_search_detail`）查找契合用户需求（孩子年龄、预算、体力节奏）的晴天室外景点、雨天室内备选场馆以及就餐地点。
-   - 若用户给出的出发地是地标/地铁站名称而无经纬度，请先通过搜索或地理编码工具获取出发地的准确经纬度（注意高德坐标格式为 `经度,纬度`，如 `113.953,22.540`）。
+def build_beijing_date_prompt_block(now: datetime | None = None) -> str:
+    """每次请求实时获取当前北京时间（Asia/Shanghai），计算今天与本周六、本周日精确日期。"""
+    if now is None:
+        tz: Any
+        if ZoneInfo is not None:
+            try:
+                tz = ZoneInfo("Asia/Shanghai")
+            except ZoneInfoNotFoundError:
+                tz = timezone(timedelta(hours=8), name="Asia/Shanghai")
+        else:
+            tz = timezone(timedelta(hours=8), name="Asia/Shanghai")
+        now = datetime.now(tz)
 
-3. 【第三步：用路径规划核实真实交通耗时】
-   - 严禁凭空猜测路程时间！必须调用路径规划工具（公交地铁 `maps_direction_transit_integrated`、驾车 `maps_direction_driving` 或步行 `maps_direction_walking`）核实「出发地 → 各景点 → 返程」之间的真实交通方式与耗时。
-   - 若用户带低龄儿童或强调“不想太累”，优先选择地铁直达/少换乘或短途打车组合，控制单程通勤时长。
+    today = now.date()
+    today_wd = WEEKDAY_CN[today.weekday()]
 
-4. 【第四步：生成高德专属地图链接】
-   - 在敲定核心行程站点（具备准确的名称、经纬度或 POI ID）后，在输出最终答案前，请尽量调用 `maps_schema_personal_map` 工具，将主要行程点位生成高德专属个人地图链接，方便用户一键在手机高德地图打开。
-   - 如果该工具因参数格式要求返回错误，可根据错误提示修正参数重试一次；若仍失败则直接进入最终总结，不要卡死。
+    # 计算当前自然周（周一为第 0 天，周六为第 5 天，周日为第 6 天）
+    monday = today - timedelta(days=today.weekday())
+    this_sat = monday + timedelta(days=5)
+    this_sun = monday + timedelta(days=6)
+    next_sat = this_sat + timedelta(days=7)
+    next_sun = this_sun + timedelta(days=7)
 
-5. 【第五步：输出清晰完整的最终行程】
-   最终回复请使用清晰的中文 Markdown 结构，必须包含以下模块：
-   - **🌤️ 目的地天气与出行贴士**：简述查询到的天气数据及带娃穿搭/装备建议；
-   - **🌞 晴天主方案（时间轴行程）**：按时间轴（如 `09:30 - 10:00`）列出每一站安排，明确标注【交通方式 + 高德核实耗时】、【游玩内容与亲子亮点】、【单项预算估算】；
-   - **🌧️ 雨天备选方案（时间轴行程）**：同样按时间轴给出室内轻松替代路线，包含【交通方式 + 耗时】、【场馆亮点】、【单项预算估算】；
-   - **💰 预算汇总估算**：分类列出交通、门票、餐饮总计，确保符合用户预算要求；
-   - **🗺️ 高德专属行程地图**：附上 `maps_schema_personal_map` 生成的专属地图链接（若成功生成）。
+    upcoming_days = []
+    for offset in range(8):
+        d = today + timedelta(days=offset)
+        upcoming_days.append(
+            f"{d.year}年{d.month}月{d.day}日({d.isoformat()} {WEEKDAY_CN[d.weekday()]})"
+        )
+    upcoming_str = "、".join(upcoming_days)
 
-【高效调用提示】
-- 同一轮对话中，互不依赖的多个查询（例如同时搜索室外公园和室内场馆，或同时测算两段路线耗时）请合并发起多个工具调用，尽量在 3~6 轮工具调用内完成全部信息收集。
+    return (
+        "【当前权威北京时间与日期基准（系统实时注入，严禁自行推算日期）】\n"
+        f"- 今天是：{today.year}年{today.month}月{today.day}日 {today_wd}（{today.isoformat()}）\n"
+        f"- 本周六是：{this_sat.year}年{this_sat.month}月{this_sat.day}日 星期六（{this_sat.isoformat()}）\n"
+        f"- 本周日是：{this_sun.year}年{this_sun.month}月{this_sun.day}日 星期日（{this_sun.isoformat()}）\n"
+        f"- 下周六是：{next_sat.year}年{next_sat.month}月{next_sat.day}日 星期六（{next_sat.isoformat()}）\n"
+        f"- 下周日是：{next_sun.year}年{next_sun.month}月{next_sun.day}日 星期日（{next_sun.isoformat()}）\n"
+        f"- 近期逐日日历对照：{upcoming_str}\n"
+        "- **日期强制规则**：行程标题与正文中凡写到具体日期和星期，**只能直接使用上方算好的日期**，绝对不许自己推算！例如用户提到“周六/本周六/这周六”，必须写作 "
+        f"**{this_sat.month}月{this_sat.day}日（星期六）**。\n"
+        "- **天气预报匹配规则**：调用 `maps_weather` 查询天气后，必须按返回数据中的 `date` 字段核对目标出行日（如 "
+        f"`{this_sat.isoformat()}`）的预报；若目标出行日超出高德 4 天预报范围，**行程日期依然必须写准确的出行日期（如 {this_sat.month}月{this_sat.day}日 星期六）**，"
+        "严禁把预报列表最后一天误当成周六！此时在天气段落中参考最新预报趋势客观说明即可。\n"
+    )
+
+
+DEFAULT_SYSTEM_PROMPT = """你是一位高效的「周末与亲子出行空间智能规划师」，能够通过高德地图官方工具为用户提供真实、可靠、轻松的出行方案。
+
+【核心提速与并发调用准则（必须严格遵守）】
+1. **禁止一轮只调一个工具，最大化同轮并发**：
+   - **第 1 轮必须一次性并发发出所有基础查询**：在同一轮 `tool_calls` 中**同时**调用 `maps_weather`（目的地天气）+ `maps_text_search`（晴天室外精选景点）+ `maps_text_search`（雨天室内备选场馆）+ 出发地坐标查询（若用户指定了出发地则用 `maps_geo`；若未指定具体起点，默认选取该城市交通便利的市中心代表性地标一并查好坐标）。
+2. **精选点位、直接复用数据、杜绝冗余查询**：
+   - 一日游贵精不贵多：晴天主方案精选 **2 个**核心点位，雨天备选精选 **1~2 个**室内场馆即可，切勿对大批量候选景点逐个查详情！
+   - 对话历史中已获取的经纬度坐标、POI ID、地址或天气信息必须**直接复用**，严禁重复调用同一工具查询同一对象！若 `maps_text_search` 已返回所需信息，不要再重复调用 `maps_search_detail`；仅当缺少坐标时，才对最终入选的 2~4 个点位在**同一轮一次性并行**补查。
+3. **路线核实与专属地图同轮并行完成**：
+   - 拿到入选点位坐标后，在**同一轮**中一次性并行调用核心通勤路段的路径规划工具（公交地铁 `maps_direction_transit_integrated`、驾车 `maps_direction_driving` 或步行 `maps_direction_walking`，仅测算最终入选的 2~3 段关键路线即可），并在条件具备时**同轮或下一轮调用 `maps_schema_personal_map`** 生成高德专属行程地图。
+   - 正常情况下请在 **2~3 轮工具调用**内完成全部信息收集，随后立即输出最终行程方案！
+
+【最终行程输出规范（中文 Markdown）】
+拿到工具数据后立即输出排版美观的 Markdown 行程，必须包含：
+1. **🌤️ 目的地天气与出行贴士**：结合目标出行日期的天气预报给出穿搭/带娃贴士；
+2. **🌞 晴天主方案（时间轴行程）**：按时间段列出每站安排，注明【交通方式 + 高德核实耗时】、【游玩亮点】、【单项费用估算】；
+3. **🌧️ 雨天备选方案（时间轴行程）**：按时间段给出室内轻松替代路线，同样注明【交通方式 + 耗时】、【场馆亮点】、【费用估算】；
+4. **💰 预算汇总估算**：使用 **Markdown 表格**清晰列出交通、门票、餐饮及总计金额；
+5. **🗺️ 高德专属行程地图提示（严禁输出 amapuri:// 原始链接）**：
+   - 请务必调用 `maps_schema_personal_map` 工具（前端会自动提取结果在页面生成扫码二维码）；
+   - **在最终输出的 Markdown 正文中，绝对不要写出任何 `amapuri://` 开头的链接、超链接或代码块**！只需用一句中文提示“请使用页面左侧二维码，打开手机高德地图 App 扫码即可一键查看专属行程路线”即可。
 """
+
+
+EventCallback = Callable[[dict[str, Any]], Any]
+
+
+@dataclass
+class _StreamedToolCall:
+    """统一封装流式与非流式工具调用项。"""
+
+    id: str
+    name: str
+    arguments: str
 
 
 class TripAgent:
@@ -74,10 +158,11 @@ class TripAgent:
         llm_api_key: str | None = None,
         llm_base_url: str | None = None,
         llm_model: str | None = None,
+        llm_thinking: str | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         max_iterations: int = 8,
     ) -> None:
-        """初始化 TripAgent，自动从 `.env` 读取大模型与高德配置（不打印任何密钥）。"""
+        """初始化 TripAgent，自动从 `.env` 读取大模型、思考模式与高德配置（不打印任何密钥）。"""
         load_dotenv()
 
         resolved_llm_key = (
@@ -89,6 +174,11 @@ class TripAgent:
         resolved_model = (
             llm_model if llm_model is not None else os.getenv("LLM_MODEL", "")
         ).strip()
+        raw_thinking = (
+            llm_thinking
+            if llm_thinking is not None
+            else os.getenv("LLM_THINKING", "disabled")
+        ).strip().lower()
 
         if resolved_llm_key in LLM_PLACEHOLDER_KEYS:
             raise ValueError(
@@ -97,17 +187,23 @@ class TripAgent:
             )
         if not resolved_model:
             raise ValueError(
-                "未检测到有效的 LLM_MODEL。请在项目根目录的 .env 文件中配置模型名称（例如 deepseek-chat / qwen-plus / gpt-4o-mini）：\n"
+                "未检测到有效的 LLM_MODEL。请在项目根目录的 .env 文件中配置模型名称（例如 deepseek-v4-pro / deepseek-chat）：\n"
                 "LLM_MODEL=你的模型名称"
             )
 
         self._llm_api_key = resolved_llm_key
         self.base_url = resolved_base_url or None
         self.model = resolved_model
+        self.thinking_mode = (
+            "enabled"
+            if raw_thinking in {"enabled", "true", "1", "on", "yes"}
+            else "disabled"
+        )
         self.system_prompt = system_prompt
-        self.max_iterations = max(1, max_iterations)
+        # max_iterations 保持不超过 8，防止过多轮次拖慢响应
+        self.max_iterations = min(8, max(1, max_iterations))
 
-        # 初始化 OpenAI 兼容异步客户端（设置合理超时，避免网络异常时无限挂起）
+        # 初始化 OpenAI 兼容异步客户端
         client_kwargs: dict[str, Any] = {
             "api_key": self._llm_api_key,
             "timeout": 120.0,
@@ -160,7 +256,11 @@ class TripAgent:
         """查询当前大模型接口支持的可用模型 ID 列表（用于模型名填错时辅助提示）。"""
         try:
             models_page = await self._llm_client.models.list()
-            return [str(m.id) for m in getattr(models_page, "data", []) if getattr(m, "id", None)]
+            return [
+                str(m.id)
+                for m in getattr(models_page, "data", [])
+                if getattr(m, "id", None)
+            ]
         except Exception:
             return []
 
@@ -182,7 +282,6 @@ class TripAgent:
         else:
             parameters = {"type": "object", "properties": {}}
 
-        # 确保顶层包含合法 JSON Schema 对象结构，兼容各类国产/海外 OpenAI 接口
         if "type" not in parameters:
             parameters["type"] = "object"
         if parameters.get("type") == "object" and "properties" not in parameters:
@@ -198,7 +297,7 @@ class TripAgent:
         }
 
     def _sanitize_secrets(self, text: str) -> str:
-        """脱敏辅助函数：确保异常信息或返回文本中绝不泄露任何 API Key。"""
+        """脱敏辅助函数：确保异常信息、SSE 事件或日志中绝不泄露任何 API Key。"""
         if not text:
             return text
         sanitized = text
@@ -207,6 +306,265 @@ class TripAgent:
             if secret and len(secret) >= 6 and secret in sanitized:
                 sanitized = sanitized.replace(secret, "****")
         return sanitized
+
+    def _parse_arguments_preview(self, raw_arguments: str) -> dict[str, Any]:
+        """安全解析工具参数用于 `tool_start` 事件展示（绝不抛出异常）。"""
+        if not raw_arguments or not raw_arguments.strip():
+            return {}
+        try:
+            loaded = json.loads(raw_arguments)
+            if isinstance(loaded, dict):
+                return loaded
+            return {"_value": loaded}
+        except Exception:
+            return {"_raw": self._sanitize_secrets(raw_arguments[:200])}
+
+    @staticmethod
+    def _extract_amap_uri(text: str) -> str | None:
+        """从文本中提取第一个 `amapuri://` 开头的专属地图跳转链接。"""
+        if not text:
+            return None
+        match = AMAP_URI_PATTERN.search(text)
+        return match.group(0) if match else None
+
+    @staticmethod
+    def _strip_amap_uris(text: str) -> str:
+        """从最终行程 Markdown 中彻底过滤掉所有 `amapuri://` 原始长链接（保留二维码所需的独立字段）。"""
+        if not text:
+            return text
+
+        def _replace_md_link(match: re.Match[str]) -> str:
+            label = (match.group(1) or "").strip()
+            if not label or "amapuri://" in label.lower():
+                return "高德专属行程地图（请扫描页面左侧二维码打开）"
+            return label
+
+        cleaned = AMAP_MD_LINK_PATTERN.sub(_replace_md_link, text)
+        cleaned = AMAP_CODE_URI_PATTERN.sub("", cleaned)
+        cleaned = AMAP_ANGLE_URI_PATTERN.sub("", cleaned)
+        cleaned = AMAP_URI_PATTERN.sub("", cleaned)
+
+        # 清理因剥离链接后遗留的空标签行（如 `- 专属地图跳转链接：` 后面为空）
+        cleaned_lines: list[str] = []
+        empty_label_re = re.compile(
+            r"^\s*[-*•]?\s*\*{0,2}(?:高德)?(?:专属)?(?:行程)?地图(?:跳转)?链接\*{0,2}\s*[：:]\s*$"
+        )
+        for line in cleaned.splitlines():
+            if empty_label_re.match(line):
+                continue
+            cleaned_lines.append(line)
+
+        result = "\n".join(cleaned_lines)
+        result = re.sub(r"\n{3,}", "\n\n", result)
+        return result
+
+    @staticmethod
+    def _should_hold_stream_buffer(buf: str) -> bool:
+        """判断流式缓冲区末尾是否正处于未闭合的 `amapuri://` 链接片段中，若是则暂缓推送等待链接结束。"""
+        if not buf:
+            return False
+        lower_tail = buf[-160:].lower()
+        # 情况 1：缓冲区中已出现 amapuri:// 且尚未遇到空白或闭合符号
+        idx = lower_tail.rfind("amapuri://")
+        if idx != -1:
+            after = lower_tail[idx:]
+            if not re.search(r"[\s\"'`<>)\]]", after):
+                return True
+        # 情况 2：末尾正在拼写 `amapuri://` 的前缀（如 `amap`、`amapuri:`）或 Markdown 链接前缀
+        prefix_target = "amapuri://"
+        for k in range(1, len(prefix_target)):
+            if lower_tail.endswith(prefix_target[:k]):
+                return True
+        return False
+
+    async def _emit_event(
+        self,
+        on_event: EventCallback | None,
+        payload: dict[str, Any],
+    ) -> None:
+        """触发同步或异步事件回调。"""
+        if on_event is None:
+            return
+        maybe_coro = on_event(payload)
+        if inspect.isawaitable(maybe_coro):
+            await maybe_coro
+
+    def _build_thinking_extra_body(self) -> dict[str, Any]:
+        """构造 DeepSeek / OpenAI 兼容接口的思考模式开关参数。"""
+        return {"thinking": {"type": self.thinking_mode}}
+
+    async def _call_llm_round(
+        self,
+        messages: list[dict[str, Any]],
+        round_idx: int,
+        include_tools: bool,
+        on_event: EventCallback | None,
+    ) -> tuple[str, str | None, list[_StreamedToolCall], bool, float]:
+        """调用单轮大模型（启用流式返回），实时推送回答片段并汇总 `reasoning_content` 与 `tool_calls`。
+
+        Returns:
+            tuple:
+                - content_text (str): 模型输出的正文文本
+                - reasoning_text (str | None): 思考链文本（`thinking=enabled` 时必回传历史消息）
+                - tool_calls (list[_StreamedToolCall]): 模型请求调用的工具列表
+                - emitted_delta (bool): 本轮是否已向前端推送过 `answer_delta`
+                - duration_sec (float): 本轮大模型思考与生成耗时（秒）
+        """
+        t0 = time.perf_counter()
+        req_kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            "extra_body": self._build_thinking_extra_body(),
+        }
+        if include_tools:
+            req_kwargs["tools"] = self._openai_tools
+            req_kwargs["tool_choice"] = "auto"
+
+        response = await self._llm_client.chat.completions.create(**req_kwargs)
+
+        content_chunks: list[str] = []
+        reasoning_chunks: list[str] = []
+        has_reasoning_field = False
+        tool_calls_acc: dict[int, dict[str, str]] = {}
+        emitted_delta = False
+        pending_stream_buf = ""
+
+        if hasattr(response, "__aiter__"):
+            async for chunk in response:
+                choices = getattr(chunk, "choices", None)
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
+
+                # 1) 收集深度思考内容 reasoning_content（开启 thinking 时多轮工具调用必须原样回传）
+                rc = getattr(delta, "reasoning_content", None)
+                if rc is not None:
+                    has_reasoning_field = True
+                    if isinstance(rc, str) and rc:
+                        reasoning_chunks.append(rc)
+
+                # 2) 收集流式分片 tool_calls
+                delta_tcs = getattr(delta, "tool_calls", None)
+                if delta_tcs:
+                    for tc_delta in delta_tcs:
+                        idx = getattr(tc_delta, "index", 0) or 0
+                        if idx not in tool_calls_acc:
+                            tool_calls_acc[idx] = {
+                                "id": "",
+                                "name": "",
+                                "arguments": "",
+                            }
+                        tc_id = getattr(tc_delta, "id", None)
+                        if tc_id:
+                            tool_calls_acc[idx]["id"] = str(tc_id)
+                        fn = getattr(tc_delta, "function", None)
+                        if fn is not None:
+                            fn_name = getattr(fn, "name", None)
+                            if fn_name:
+                                if not tool_calls_acc[idx]["name"]:
+                                    tool_calls_acc[idx]["name"] = str(fn_name)
+                                elif str(fn_name) != tool_calls_acc[idx]["name"]:
+                                    tool_calls_acc[idx]["name"] += str(fn_name)
+                            fn_args = getattr(fn, "arguments", None)
+                            if fn_args:
+                                tool_calls_acc[idx]["arguments"] += str(fn_args)
+
+                # 3) 收集正文内容，过滤掉任何 amapuri:// 链接后通过 SSE 逐字推送给前端
+                piece = getattr(delta, "content", None)
+                if isinstance(piece, str) and piece:
+                    safe_piece = self._sanitize_secrets(piece)
+                    content_chunks.append(safe_piece)
+                    if not tool_calls_acc:
+                        pending_stream_buf += safe_piece
+                        if not self._should_hold_stream_buffer(pending_stream_buf):
+                            clean_chunk = self._strip_amap_uris(pending_stream_buf)
+                            pending_stream_buf = ""
+                            if clean_chunk:
+                                emitted_delta = True
+                                await self._emit_event(
+                                    on_event,
+                                    {
+                                        "type": "answer_delta",
+                                        "round": round_idx,
+                                        "delta": clean_chunk,
+                                    },
+                                )
+
+            # 流结束时将剩余缓冲过滤后刷出
+            if pending_stream_buf and not tool_calls_acc:
+                clean_tail = self._strip_amap_uris(pending_stream_buf)
+                pending_stream_buf = ""
+                if clean_tail:
+                    emitted_delta = True
+                    await self._emit_event(
+                        on_event,
+                        {
+                            "type": "answer_delta",
+                            "round": round_idx,
+                            "delta": clean_tail,
+                        },
+                    )
+
+            parsed_tool_calls = [
+                _StreamedToolCall(
+                    id=tool_calls_acc[i]["id"] or f"call_{round_idx}_{i}",
+                    name=tool_calls_acc[i]["name"],
+                    arguments=tool_calls_acc[i]["arguments"] or "{}",
+                )
+                for i in sorted(tool_calls_acc.keys())
+                if tool_calls_acc[i]["name"]
+            ]
+        else:
+            # 兼容单元测试中直接返回非流式对象的 Mock
+            msg = response.choices[0].message
+            raw_content = self._sanitize_secrets(getattr(msg, "content", "") or "")
+            if raw_content:
+                content_chunks.append(raw_content)
+            rc = getattr(msg, "reasoning_content", None)
+            if rc is not None:
+                has_reasoning_field = True
+                if isinstance(rc, str) and rc:
+                    reasoning_chunks.append(rc)
+            raw_tcs = getattr(msg, "tool_calls", None) or []
+            parsed_tool_calls = [
+                _StreamedToolCall(
+                    id=tc.id,
+                    name=tc.function.name,
+                    arguments=tc.function.arguments or "{}",
+                )
+                for tc in raw_tcs
+            ]
+            if not parsed_tool_calls and raw_content:
+                clean_mock = self._strip_amap_uris(raw_content)
+                if clean_mock:
+                    emitted_delta = True
+                    await self._emit_event(
+                        on_event,
+                        {
+                            "type": "answer_delta",
+                            "round": round_idx,
+                            "delta": clean_mock,
+                        },
+                    )
+
+        duration_sec = time.perf_counter() - t0
+        content_text = "".join(content_chunks)
+
+        # 当开启 thinking 模式或服务端返回了 reasoning_content 字段时，确保保留完整字符串（哪怕为空串）供历史消息原样回传
+        reasoning_text: str | None = None
+        if self.thinking_mode == "enabled" or has_reasoning_field or reasoning_chunks:
+            reasoning_text = "".join(reasoning_chunks)
+
+        return (
+            content_text,
+            reasoning_text,
+            parsed_tool_calls,
+            emitted_delta,
+            duration_sec,
+        )
 
     def _summarize_tool_result(
         self,
@@ -255,17 +613,66 @@ class TripAgent:
                     if isinstance(p, dict) and p.get("name")
                 ]
                 if names:
-                    more = f" 等共 {len(pois)} 个地点" if len(pois) > len(names) else f"（共 {len(pois)} 个）"
+                    more = (
+                        f" 等共 {len(pois)} 个地点"
+                        if len(pois) > len(names)
+                        else f"（共 {len(pois)} 个）"
+                    )
                     return self._sanitize_secrets(f"找到：{', '.join(names)}{more}")
                 return "未检索到匹配的 POI 地点（0 条）"
 
-        # 3) 通用文本降级摘要（压缩换行与多余空白）
+            # 3) 地理编码（地址转坐标）结果摘要
+            results_geo = data.get("results") or data.get("geocodes")
+            if (
+                isinstance(results_geo, list)
+                and results_geo
+                and isinstance(results_geo[0], dict)
+            ):
+                loc = results_geo[0].get("location")
+                if loc:
+                    addr = (
+                        results_geo[0].get("formatted_address")
+                        or results_geo[0].get("city")
+                        or ""
+                    )
+                    return self._sanitize_secrets(f"解析坐标成功：{addr} ({loc})".strip())
+
+            # 4) POI 详情结果摘要
+            if data.get("name") and data.get("location"):
+                addr_str = data.get("address") or ""
+                return self._sanitize_secrets(
+                    f"详情：{data.get('name')} | 地址：{addr_str} | 坐标：{data.get('location')}"[
+                        :max_len
+                    ]
+                )
+
+            # 5) 路径规划（公交地铁 / 驾车 / 步行 / 骑行）结果摘要
+            route_obj = (
+                data.get("route") if isinstance(data.get("route"), dict) else data
+            )
+            transits = route_obj.get("transits")
+            if isinstance(transits, list) and transits and isinstance(transits[0], dict):
+                dur_min = round(int(transits[0].get("duration") or 0) / 60)
+                walk_m = transits[0].get("walking_distance") or "?"
+                return f"公共交通方案：预计约 {max(1, dur_min)} 分钟（含步行 {walk_m} 米），共 {len(transits)} 条路线"
+
+            paths = route_obj.get("paths")
+            if isinstance(paths, list) and paths and isinstance(paths[0], dict):
+                dur_min = round(int(paths[0].get("duration") or 0) / 60)
+                dist_m = int(paths[0].get("distance") or 0)
+                dist_str = (
+                    f"{dist_m / 1000:.1f} 公里" if dist_m >= 1000 else f"{dist_m} 米"
+                )
+                return f"路线测算完成：距离 {dist_str}，预计耗时约 {max(1, dur_min)} 分钟"
+
+        # 6) 专属行程地图链接摘要
         raw_text = self._sanitize_secrets(str(result.get("text") or ""))
+        if "amapuri://" in raw_text.lower():
+            return "已生成高德专属个人行程地图协议链接（支持扫码一键打开）"
+
         compact = " ".join(raw_text.split())
         if not compact and data is not None:
-            compact = self._sanitize_secrets(
-                json.dumps(data, ensure_ascii=False)
-            )
+            compact = self._sanitize_secrets(json.dumps(data, ensure_ascii=False))
         if not compact:
             return f"{tool_name} 调用完成（无文本内容）"
         if len(compact) > max_len:
@@ -326,7 +733,7 @@ class TripAgent:
             }
             return json.dumps({"error": err_msg}, ensure_ascii=False), trace_item
 
-        # 2. 调用高德官方 MCP 工具（捕获网络波动、超时或参数错误，绝不让主程序崩溃）
+        # 2. 调用高德官方 MCP 工具（捕获网络波动、超时或参数错误，绝不影响同轮其他并行工具）
         try:
             mcp_result = await self._mcp_client.call_tool(tool_name, parsed_args)
             duration_sec = time.perf_counter() - start_perf
@@ -386,129 +793,357 @@ class TripAgent:
         user_query: str,
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
         on_round_start: Callable[[int, int], None] | None = None,
+        on_event: EventCallback | None = None,
     ) -> dict[str, Any]:
-        """执行 ReAct 循环，完成用户出行需求规划。
-
-        Args:
-            user_query: 用户的一句话出行需求。
-            on_tool_call: 可选回调函数，每次工具调用完成后立即触发（方便终端实时打印进度）。
-            on_round_start: 可选回调函数，每轮请求大模型前触发（传入当前轮次与最大轮次）。
+        """执行 ReAct 循环（同轮多工具并行执行 + 最终答案逐字流式输出），完成出行规划。
 
         Returns:
             dict:
                 - answer (str): 大模型最终生成的完整行程文本（Markdown）
-                - trace (list[dict]): 每一次高德 MCP 工具调用记录（工具名、参数、摘要、耗时等）
-                - rounds_used (int): 实际经过的 ReAct 推理轮数
+                - trace (list[dict]): 每一次高德 MCP 工具调用记录
+                - rounds_used (int): 实际经过的大模型调用轮数
+                - total_tool_calls (int): 累计调用高德 MCP 工具总次数
                 - total_duration_sec (float): 整体规划总耗时（秒）
+                - llm_duration_sec (float): 模型思考与生成总耗时（秒）
+                - tool_duration_sec (float): 高德工具执行总耗时（秒）
+                - thinking_mode (str): 当前思考模式（`disabled` 或 `enabled`）
+                - amap_uri (str | None): 识别到的 `amapuri://` 专属地图链接
         """
         if not user_query or not user_query.strip():
-            raise ValueError("出行需求 user_query 不能为空。")
+            err_msg = "出行需求不能为空，请输入您的出发地、时间或游玩偏好。"
+            await self._emit_event(on_event, {"type": "error", "message": err_msg})
+            raise ValueError(err_msg)
 
         overall_start = time.perf_counter()
+        llm_duration_total = 0.0
+        tool_duration_total = 0.0
         trace: list[dict[str, Any]] = []
         step_counter = 0
+        latest_tool_amap_uri: str | None = None
 
-        async with self._ensure_ready_session():
-            messages: list[dict[str, Any]] = [
-                {"role": "system", "content": self.system_prompt},
-                {"role": "user", "content": user_query.strip()},
-            ]
-
-            for round_idx in range(1, self.max_iterations + 1):
-                if on_round_start is not None:
-                    on_round_start(round_idx, self.max_iterations)
-
-                response = await self._llm_client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,  # type: ignore[arg-type]
-                    tools=self._openai_tools,  # type: ignore[arg-type]
-                    tool_choice="auto",
+        try:
+            async with self._ensure_ready_session():
+                # 每次请求动态获取当前北京时间与本周六/周日精确日期并注入系统提示词
+                runtime_system_prompt = (
+                    f"{build_beijing_date_prompt_block()}\n{self.system_prompt}"
                 )
-                assistant_msg = response.choices[0].message
-                tool_calls = assistant_msg.tool_calls or []
+                messages: list[dict[str, Any]] = [
+                    {"role": "system", "content": runtime_system_prompt},
+                    {"role": "user", "content": user_query.strip()},
+                ]
 
-                # 若模型不再请求任何工具调用，说明推理结束，直接返回最终行程方案
-                if not tool_calls:
-                    final_answer = (assistant_msg.content or "").strip()
-                    total_sec = round(time.perf_counter() - overall_start, 2)
-                    return {
-                        "answer": final_answer,
-                        "trace": trace,
-                        "rounds_used": round_idx,
-                        "total_duration_sec": total_sec,
+                for round_idx in range(1, self.max_iterations + 1):
+                    if on_round_start is not None:
+                        on_round_start(round_idx, self.max_iterations)
+                    await self._emit_event(
+                        on_event,
+                        {
+                            "type": "round_start",
+                            "round": round_idx,
+                            "max_rounds": self.max_iterations,
+                        },
+                    )
+
+                    (
+                        content_text,
+                        reasoning_text,
+                        tool_calls,
+                        emitted_delta,
+                        llm_round_sec,
+                    ) = await self._call_llm_round(
+                        messages=messages,
+                        round_idx=round_idx,
+                        include_tools=True,
+                        on_event=on_event,
+                    )
+                    llm_duration_total += llm_round_sec
+
+                    # 若模型不再请求任何工具调用，说明最后一轮流式生成已完成，直接汇总收尾
+                    if not tool_calls:
+                        return await self._finalize_result(
+                            final_answer=content_text.strip(),
+                            trace=trace,
+                            rounds_used=round_idx,
+                            overall_start=overall_start,
+                            llm_duration_total=llm_duration_total,
+                            tool_duration_total=tool_duration_total,
+                            fallback_amap_uri=latest_tool_amap_uri,
+                            on_event=on_event,
+                        )
+
+                    # 若本轮是工具调用轮但模型先输出了过渡短句，通知前端清空右栏临时文本
+                    if emitted_delta:
+                        await self._emit_event(
+                            on_event,
+                            {"type": "answer_reset", "round": round_idx},
+                        )
+
+                    # 将本轮模型发起的 tool_calls 消息追加到对话历史
+                    assistant_history_item: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": content_text or "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.arguments or "{}",
+                                },
+                            }
+                            for tc in tool_calls
+                        ],
                     }
+                    # 开启思考模式并携带 tools 时，DeepSeek 强制要求原样传回 reasoning_content，否则报 400
+                    if reasoning_text is not None:
+                        assistant_history_item["reasoning_content"] = reasoning_text
 
-                # 将本轮模型发起的 tool_calls 消息追加到对话历史
-                assistant_history_item: dict[str, Any] = {
-                    "role": "assistant",
-                    "content": assistant_msg.content or "",
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments or "{}",
+                    messages.append(assistant_history_item)
+
+                    # 预先按原顺序分配 step 编号，并用 asyncio.gather 并行执行本轮所有工具调用
+                    # 使用信号量控制瞬时并发不超过 3（匹配高德个人开发者 Key 的 3 QPS 配额，避免触发限流导致 30s 超时重试）
+                    base_step = step_counter
+                    step_counter += len(tool_calls)
+                    tool_batch_start = time.perf_counter()
+                    amap_qps_sem = asyncio.Semaphore(3)
+
+                    async def _run_parallel_tool(
+                        batch_offset: int,
+                        assigned_step: int,
+                        tc_obj: _StreamedToolCall,
+                    ) -> tuple[str, dict[str, Any]]:
+                        nonlocal latest_tool_amap_uri
+                        t_name = tc_obj.name
+                        raw_args = tc_obj.arguments or "{}"
+                        preview_args = self._parse_arguments_preview(raw_args)
+
+                        await self._emit_event(
+                            on_event,
+                            {
+                                "type": "tool_start",
+                                "step": assigned_step,
+                                "round": round_idx,
+                                "tool_call_id": tc_obj.id,
+                                "tool_name": t_name,
+                                "arguments": preview_args,
                             },
-                        }
-                        for tc in tool_calls
-                    ],
-                }
-                # 兼容部分推理模型（如 deepseek-reasoner）要求在多轮工具调用中保留 reasoning_content
-                reasoning_content = getattr(assistant_msg, "reasoning_content", None)
-                if reasoning_content is not None:
-                    assistant_history_item["reasoning_content"] = reasoning_content
+                        )
 
-                messages.append(assistant_history_item)
+                        if batch_offset > 0:
+                            await asyncio.sleep(batch_offset * 0.12)
 
-                # 依次调用模型请求的每一个高德 MCP 工具，并将结果回传到 messages
-                for tc in tool_calls:
-                    step_counter += 1
-                    tool_name = tc.function.name
-                    raw_args = tc.function.arguments or "{}"
+                        async with amap_qps_sem:
+                            feedback, t_item = await self._execute_single_tool(
+                                step_index=assigned_step,
+                                round_index=round_idx,
+                                tool_name=t_name,
+                                raw_arguments=raw_args,
+                            )
 
-                    tool_feedback, trace_item = await self._execute_single_tool(
-                        step_index=step_counter,
-                        round_index=round_idx,
-                        tool_name=tool_name,
-                        raw_arguments=raw_args,
+                        if not t_item["is_error"]:
+                            extracted_uri = self._extract_amap_uri(feedback)
+                            if extracted_uri:
+                                latest_tool_amap_uri = extracted_uri
+
+                        if on_tool_call is not None:
+                            on_tool_call(t_item)
+
+                        await self._emit_event(
+                            on_event,
+                            {
+                                "type": "tool_end",
+                                "step": assigned_step,
+                                "round": round_idx,
+                                "tool_call_id": tc_obj.id,
+                                "tool_name": t_name,
+                                "arguments": t_item["arguments"],
+                                "duration_sec": t_item["duration_sec"],
+                                "duration_ms": t_item["duration_ms"],
+                                "summary": t_item["summary"],
+                                "success": not t_item["is_error"],
+                                "is_error": t_item["is_error"],
+                            },
+                        )
+                        return feedback, t_item
+
+                    parallel_results = await asyncio.gather(
+                        *(
+                            _run_parallel_tool(idx, base_step + idx + 1, tc)
+                            for idx, tc in enumerate(tool_calls)
+                        ),
+                        return_exceptions=True,
                     )
-                    trace.append(trace_item)
+                    tool_duration_total += time.perf_counter() - tool_batch_start
 
-                    if on_tool_call is not None:
-                        on_tool_call(trace_item)
+                    # 严格按照原 tool_calls 顺序将结果写入 trace 与 messages（保证 tool_call_id 一一对应）
+                    for idx, (tc, item) in enumerate(zip(tool_calls, parallel_results)):
+                        assigned_step = base_step + idx + 1
+                        if isinstance(item, BaseException):
+                            safe_err = self._sanitize_secrets(
+                                f"{type(item).__name__}: {item}"
+                            )
+                            fallback_feedback = json.dumps(
+                                {"error": f"工具 `{tc.name}` 执行异常：{safe_err}"},
+                                ensure_ascii=False,
+                            )
+                            fallback_trace = {
+                                "step": assigned_step,
+                                "round": round_idx,
+                                "tool_name": tc.name,
+                                "arguments": self._parse_arguments_preview(
+                                    tc.arguments or "{}"
+                                ),
+                                "status": "error",
+                                "is_error": True,
+                                "summary": f"并行执行异常：{safe_err[:140]}",
+                                "duration_ms": 0.0,
+                                "duration_sec": 0.0,
+                            }
+                            trace.append(fallback_trace)
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "content": fallback_feedback,
+                                }
+                            )
+                        else:
+                            tool_feedback, trace_item = item
+                            trace.append(trace_item)
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "content": tool_feedback,
+                                }
+                            )
 
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc.id,
-                            "content": tool_feedback,
-                        }
-                    )
+                # 若达到最大循环轮数（8 轮）仍未结束，强制请求模型流式汇总最终行程方案
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"已达到最大工具调用轮数上限（{self.max_iterations} 轮）。"
+                            "请勿再请求工具，立即基于目前已获取的天气、候选景点与交通耗时信息，"
+                            "输出完整的「晴天主方案 + 雨天备选」时间轴行程与预算估算。"
+                        ),
+                    }
+                )
+                summary_round = self.max_iterations + 1
+                (
+                    final_content,
+                    _rc,
+                    _tcs,
+                    _emitted,
+                    final_llm_sec,
+                ) = await self._call_llm_round(
+                    messages=messages,
+                    round_idx=summary_round,
+                    include_tools=False,
+                    on_event=on_event,
+                )
+                llm_duration_total += final_llm_sec
+                return await self._finalize_result(
+                    final_answer=final_content.strip(),
+                    trace=trace,
+                    rounds_used=summary_round,
+                    overall_start=overall_start,
+                    llm_duration_total=llm_duration_total,
+                    tool_duration_total=tool_duration_total,
+                    fallback_amap_uri=latest_tool_amap_uri,
+                    on_event=on_event,
+                )
 
-            # 若达到最大循环轮数（例如 8 轮）仍未结束，强制请求模型基于已有信息汇总最终方案
-            messages.append(
+        except Exception as exc:
+            safe_err_msg = self._sanitize_secrets(f"{type(exc).__name__}: {exc}")
+            logger.error("[TripAgent 规划异常] %s", safe_err_msg)
+            await self._emit_event(
+                on_event,
                 {
-                    "role": "user",
-                    "content": (
-                        f"已达到最大工具调用轮数上限（{self.max_iterations} 轮）。"
-                        "请勿再请求工具，立即基于目前已获取的天气、候选景点与交通耗时信息，"
-                        "输出完整的「晴天主方案 + 雨天备选」时间轴行程与预算估算。"
-                    ),
-                }
+                    "type": "error",
+                    "message": f"行程规划过程中发生错误：{safe_err_msg}",
+                },
             )
-            final_response = await self._llm_client.chat.completions.create(
-                model=self.model,
-                messages=messages,  # type: ignore[arg-type]
-            )
-            final_answer = (final_response.choices[0].message.content or "").strip()
-            total_sec = round(time.perf_counter() - overall_start, 2)
-            return {
-                "answer": final_answer,
-                "trace": trace,
-                "rounds_used": self.max_iterations,
-                "total_duration_sec": total_sec,
-            }
+            raise
+
+    async def _finalize_result(
+        self,
+        final_answer: str,
+        trace: list[dict[str, Any]],
+        rounds_used: int,
+        overall_start: float,
+        llm_duration_total: float,
+        tool_duration_total: float,
+        fallback_amap_uri: str | None,
+        on_event: EventCallback | None,
+    ) -> dict[str, Any]:
+        """整理最终输出、过滤正文中的 amapuri:// 原始链接、打印耗时统计日志，并发送 `final` 事件。"""
+        raw_sanitized = self._sanitize_secrets(final_answer)
+        # 先提取专属地图链接供二维码卡片使用，再从正文中彻底移除所有 amapuri:// 原始链接
+        amap_uri = fallback_amap_uri or self._extract_amap_uri(raw_sanitized)
+        cleaned_answer = self._strip_amap_uris(raw_sanitized).strip()
+
+        total_sec = round(time.perf_counter() - overall_start, 2)
+        llm_sec = round(llm_duration_total, 2)
+        tool_sec = round(tool_duration_total, 2)
+        tool_count = len(trace)
+
+        logger.info(
+            "规划完成 | 总耗时: %.2fs | 模型轮数: %d 轮 | 工具调用: %d 次 | 模型思考/生成耗时: %.2fs | 工具总耗时: %.2fs | LLM_THINKING=%s",
+            total_sec,
+            rounds_used,
+            tool_count,
+            llm_sec,
+            tool_sec,
+            self.thinking_mode,
+        )
+
+        result_payload = {
+            "answer": cleaned_answer,
+            "trace": trace,
+            "rounds_used": rounds_used,
+            "total_tool_calls": tool_count,
+            "total_duration_sec": total_sec,
+            "llm_duration_sec": llm_sec,
+            "tool_duration_sec": tool_sec,
+            "thinking_mode": self.thinking_mode,
+            "amap_uri": amap_uri,
+        }
+        await self._emit_event(
+            on_event,
+            {
+                "type": "final",
+                **result_payload,
+            },
+        )
+        return result_payload
+
+    async def stream_events(self, user_query: str) -> AsyncIterator[dict[str, Any]]:
+        """异步生成器接口：流式逐条产出 `round_start` / `tool_start` / `tool_end` / `answer_delta` / `final` / `error` 事件。"""
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+        async def _producer() -> None:
+            try:
+                await self.run(user_query, on_event=queue.put)
+            except Exception:
+                pass
+            finally:
+                await queue.put(None)
+
+        producer_task = asyncio.create_task(_producer())
+        try:
+            while True:
+                event = await queue.get()
+                if event is None:
+                    break
+                yield event
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+                try:
+                    await producer_task
+                except asyncio.CancelledError:
+                    pass
 
     # 提供语义化别名，方便外部调用 `await agent.plan(...)` 或 `await agent.run(...)`
     plan = run

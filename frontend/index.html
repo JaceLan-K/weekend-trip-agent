@@ -1,0 +1,1166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>周末出行 AI 规划师 · 基于高德 MCP 的空间智能 Agent</title>
+
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- marked.js CDN（主备双源保障国内网络稳定加载） -->
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script>
+    if (!window.marked) {
+      document.write('<script src="https://unpkg.com/marked@12.0.2/marked.min.js"><\/script>');
+    }
+  </script>
+
+  <!-- qrcode.js CDN（支持超长 amapuri:// 协议链接，主备双源） -->
+  <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js"></script>
+  <script>
+    if (!window.QRCode) {
+      document.write('<script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"><\/script>');
+    }
+  </script>
+
+  <style>
+    /* 行程方案 Markdown 美观排版样式 */
+    .markdown-body {
+      color: #1e293b;
+      line-height: 1.8;
+      font-size: 0.96rem;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .markdown-body > *:first-child {
+      margin-top: 0 !important;
+    }
+    .markdown-body h1 {
+      font-size: 1.5rem;
+      font-weight: 800;
+      color: #0f172a;
+      margin: 1.25rem 0 0.9rem;
+      padding-bottom: 0.55rem;
+      border-bottom: 2px solid #e2e8f0;
+      letter-spacing: -0.01em;
+    }
+    .markdown-body h2 {
+      font-size: 1.2rem;
+      font-weight: 700;
+      color: #0f172a;
+      margin: 1.5rem 0 0.75rem;
+      padding: 0.35rem 0.75rem;
+      border-left: 4px solid #2563eb;
+      background: linear-gradient(90deg, #eff6ff 0%, rgba(239, 246, 255, 0) 100%);
+      border-radius: 0 0.45rem 0.45rem 0;
+    }
+    .markdown-body h3 {
+      font-size: 1.06rem;
+      font-weight: 700;
+      color: #1e3a8a;
+      margin: 1.2rem 0 0.5rem;
+    }
+    .markdown-body h4 {
+      font-size: 0.98rem;
+      font-weight: 600;
+      color: #334155;
+      margin: 0.95rem 0 0.4rem;
+    }
+    .markdown-body p {
+      margin: 0.65rem 0;
+    }
+    .markdown-body ul {
+      list-style-type: disc;
+      padding-left: 1.5rem;
+      margin: 0.6rem 0 0.85rem;
+    }
+    .markdown-body ol {
+      list-style-type: decimal;
+      padding-left: 1.5rem;
+      margin: 0.6rem 0 0.85rem;
+    }
+    .markdown-body li {
+      margin: 0.38rem 0;
+      padding-left: 0.15rem;
+    }
+    .markdown-body li > ul,
+    .markdown-body li > ol {
+      margin: 0.3rem 0 0.4rem;
+    }
+    .markdown-body strong {
+      color: #0f172a;
+      font-weight: 600;
+    }
+    .markdown-body blockquote {
+      margin: 0.95rem 0;
+      padding: 0.75rem 1.1rem;
+      border-left: 4px solid #3b82f6;
+      background-color: #f8fafc;
+      color: #475569;
+      border-radius: 0 0.5rem 0.5rem 0;
+    }
+    .markdown-body hr {
+      border: 0;
+      border-top: 1px solid #e2e8f0;
+      margin: 1.4rem 0;
+    }
+    .markdown-body code {
+      background-color: #f1f5f9;
+      color: #0f172a;
+      padding: 0.15rem 0.42rem;
+      border-radius: 0.32rem;
+      font-size: 0.85em;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    .markdown-body pre {
+      background-color: #0f172a;
+      color: #f8fafc;
+      padding: 0.9rem 1.1rem;
+      border-radius: 0.6rem;
+      overflow-x: auto;
+      margin: 0.85rem 0;
+    }
+    .markdown-body pre code {
+      background: transparent;
+      color: inherit;
+      padding: 0;
+    }
+    .markdown-body a {
+      color: #2563eb;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    /* 表格带清晰边框 + 超宽自动横向滚动 */
+    .markdown-body .table-wrapper {
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      margin: 1rem 0 1.2rem;
+      border-radius: 0.6rem;
+      border: 1px solid #cbd5e1;
+      background: #ffffff;
+    }
+    .markdown-body table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+      min-width: 480px;
+    }
+    .markdown-body th,
+    .markdown-body td {
+      border: 1px solid #cbd5e1;
+      padding: 0.62rem 0.9rem;
+      text-align: left;
+      vertical-align: top;
+    }
+    .markdown-body th {
+      background-color: #f1f5f9;
+      color: #0f172a;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .markdown-body tr:nth-child(even) td {
+      background-color: #f8fafc;
+    }
+    .markdown-body tr:hover td {
+      background-color: #eff6ff;
+    }
+
+    /* 流式逐字输出末尾光标动画 */
+    .streaming-cursor::after {
+      content: '▋';
+      display: inline-block;
+      margin-left: 3px;
+      color: #2563eb;
+      animation: cursorBlink 0.9s steps(2, start) infinite;
+    }
+    @keyframes cursorBlink {
+      to {
+        visibility: hidden;
+      }
+    }
+
+    /* 内部柔和滚动条 */
+    .custom-scrollbar::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb {
+      background: #cbd5e1;
+      border-radius: 9999px;
+    }
+    .custom-scrollbar::-webkit-scrollbar-thumb:hover {
+      background: #94a3b8;
+    }
+
+    /* 原生 CSS 双栏兜底保障：屏幕宽度 ≥768px（含笔记本高分屏缩放及 ≥1024px 宽屏）强制左 1/3 + 右 2/3 双栏，手机窄屏单栏 */
+    .hidden {
+      display: none !important;
+    }
+    .two-col-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 1.25rem;
+      align-items: start;
+    }
+    @media (min-width: 768px) {
+      .two-col-layout {
+        grid-template-columns: repeat(12, minmax(0, 1fr));
+        gap: 1.5rem;
+      }
+      .two-col-layout > .left-col {
+        grid-column: span 4 / span 4;
+        min-width: 0;
+      }
+      .two-col-layout > .right-col {
+        grid-column: span 8 / span 8;
+        min-width: 0;
+      }
+    }
+  </style>
+</head>
+<body class="min-h-screen bg-gradient-to-br from-slate-50 via-blue-50/35 to-indigo-50/35 text-slate-800 pb-14">
+  <!-- 顶部导航栏 -->
+  <header class="bg-white/90 backdrop-blur-md border-b border-slate-200/80 sticky top-0 z-30 shadow-2xs">
+    <div class="max-w-[1560px] mx-auto px-4 sm:px-6 lg:px-8 py-3 flex flex-wrap items-center justify-between gap-2">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-sm shadow-blue-500/20 shrink-0">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="text-lg sm:text-xl font-bold tracking-tight text-slate-900">周末出行 AI 规划师</h1>
+          <p class="text-xs text-slate-500">基于高德 MCP 的空间智能 Agent</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 text-xs text-slate-500">
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-medium">
+          <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+          高德官方 MCP 实时空间核验
+        </span>
+      </div>
+    </div>
+  </header>
+
+  <!-- 主体区：屏幕宽度 ≥768px（兼容笔记本缩放与 ≥1024px 宽屏）左 1/3 + 右 2/3 两栏，手机窄屏自动上下单栏 -->
+  <main class="max-w-[1560px] mx-auto px-4 sm:px-6 lg:px-8 py-5">
+    <div id="mainTwoColGrid" class="two-col-layout grid grid-cols-1 md:grid-cols-12 gap-5 lg:gap-6 items-start">
+      <!-- ================= 左栏（约 1/3 宽：col-span-4） ================= -->
+      <aside id="leftColumn" class="left-col md:col-span-4 space-y-5 min-w-0">
+        <!-- 1. 输入框 + 示例按钮卡片 -->
+        <section class="bg-white rounded-2xl shadow-sm border border-slate-200/90 p-4 sm:p-5">
+          <label for="queryInput" class="block text-sm font-bold text-slate-800 mb-2">
+            你的周末 / 亲子出行需求
+          </label>
+          <textarea
+            id="queryInput"
+            rows="3"
+            placeholder="例如：这周六我带 6 岁孩子从深圳高新园地铁站出发，预算 500 元以内，不想太累，帮我安排一天"
+            class="w-full rounded-xl border border-slate-300 bg-slate-50/60 px-3.5 py-2.5 text-sm text-slate-800 placeholder-slate-400 focus:bg-white focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10 outline-none transition resize-y"
+          ></textarea>
+
+          <!-- 开始规划主按钮 -->
+          <button
+            id="planBtn"
+            type="button"
+            class="mt-3 w-full inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-semibold text-sm shadow-md shadow-blue-600/20 transition disabled:opacity-60 disabled:cursor-not-allowed"
+          >
+            <svg id="planBtnIcon" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
+            </svg>
+            <svg id="planBtnSpinner" class="hidden w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
+              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+            </svg>
+            <span id="planBtnText">开始规划</span>
+          </button>
+
+          <!-- 3 个可点击的示例需求按钮 -->
+          <div class="mt-3.5 pt-3 border-t border-slate-100">
+            <p class="text-xs font-medium text-slate-400 mb-2">点击填入示例需求：</p>
+            <div class="flex flex-col gap-1.5">
+              <button
+                type="button"
+                data-query="这周六我带 6 岁孩子从深圳高新园地铁站出发，预算 500 元以内，不想太累，帮我安排一天"
+                class="example-tag text-left text-xs px-3 py-2 rounded-xl bg-blue-50/80 hover:bg-blue-100/90 text-blue-700 border border-blue-200/70 transition disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                🧒 带 6 岁孩子周六从深圳高新园出发预算 500
+              </button>
+              <button
+                type="button"
+                data-query="这周日我和对象情侣两个人在广州想去看展、逛有氛围感的街区、吃地道好吃的，预算 600 元以内，帮我安排一天"
+                class="example-tag text-left text-xs px-3 py-2 rounded-xl bg-indigo-50/80 hover:bg-indigo-100/90 text-indigo-700 border border-indigo-200/70 transition disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                🎨 情侣周日在广州想去看展吃好吃的
+              </button>
+              <button
+                type="button"
+                data-query="这周六我们朋友 4 人从北京国贸出发去郊区爬山吸氧，强度适中别太累，人均预算 300 元以内，帮我规划一天"
+                class="example-tag text-left text-xs px-3 py-2 rounded-xl bg-emerald-50/80 hover:bg-emerald-100/90 text-emerald-700 border border-emerald-200/70 transition disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                ⛰️ 朋友 4 人从北京国贸出发去郊区爬山
+              </button>
+            </div>
+          </div>
+
+          <!-- 中文错误提示横幅（默认隐藏） -->
+          <div
+            id="errorBanner"
+            class="hidden mt-3.5 rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs text-red-700 flex items-start gap-2"
+            role="alert"
+          >
+            <svg class="w-4 h-4 text-red-500 shrink-0 mt-0.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+            </svg>
+            <div class="flex-1 min-w-0">
+              <p class="font-semibold">规划遇到问题</p>
+              <p id="errorMessage" class="mt-0.5 text-red-600 break-words"></p>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. Agent 执行过程时间线（内部固定最大高度滚动，不拉长整页） -->
+        <section class="bg-white rounded-2xl shadow-sm border border-slate-200/90 overflow-hidden flex flex-col">
+          <div class="px-4 py-3.5 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span id="agentPulseDot" class="w-2.5 h-2.5 rounded-full bg-slate-300"></span>
+              <h2 class="text-sm font-bold text-slate-900">Agent 调用链路</h2>
+            </div>
+            <div
+              id="statsBadge"
+              class="text-[11px] font-medium px-2.5 py-1 rounded-full bg-white border border-slate-200 text-slate-600"
+            >
+              第 <span id="statRound" class="font-bold text-blue-600">0</span> 轮 · 已调用
+              <span id="statTools" class="font-bold text-indigo-600">0</span> 次工具 · 已用时
+              <span id="statElapsed" class="font-bold text-slate-800">0.0</span> 秒
+            </div>
+          </div>
+
+          <!-- 实时推理状态条 -->
+          <div id="thinkingBar" class="hidden px-4 py-2 bg-blue-50/80 border-b border-blue-100 text-xs text-blue-700 flex items-center gap-2">
+            <svg class="w-3.5 h-3.5 animate-spin text-blue-600 shrink-0" fill="none" viewBox="0 0 24 24">
+              <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+              <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+            </svg>
+            <span id="thinkingText" class="truncate">大模型正在分析需求并调度高德地图工具...</span>
+          </div>
+
+          <!-- 内部滚动时间线区域 -->
+          <div id="timelineContainer" class="p-4 max-h-[380px] xl:max-h-[440px] overflow-y-auto custom-scrollbar">
+            <div id="timelineEmpty" class="py-8 text-center text-slate-400 text-xs space-y-1.5">
+              <div class="w-10 h-10 rounded-xl bg-slate-100 text-slate-400 mx-auto flex items-center justify-center">
+                <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+                </svg>
+              </div>
+              <p class="font-medium text-slate-500">尚未开始执行</p>
+              <p class="text-slate-400">查天气 → 搜景点 → 核实耗时 → 生成地图，将在此实时展示</p>
+            </div>
+
+            <ol id="timelineList" class="hidden relative border-l-2 border-slate-200 ml-2.5 space-y-3.5"></ol>
+          </div>
+        </section>
+
+        <!-- 3. 二维码卡片（位于左栏底部，识别到 amapuri:// 时自动显示） -->
+        <section
+          id="qrCard"
+          class="hidden bg-gradient-to-br from-blue-600 via-indigo-600 to-blue-700 rounded-2xl shadow-md p-4 sm:p-5 text-white"
+        >
+          <div class="flex flex-col xl:flex-row items-center gap-4">
+            <div class="bg-white p-2 rounded-xl shadow-inner shrink-0 flex items-center justify-center">
+              <div id="qrCanvasWrap" class="w-[144px] h-[144px] flex items-center justify-center"></div>
+            </div>
+            <div class="flex-1 text-center xl:text-left space-y-2">
+              <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/15 text-[11px] font-medium">
+                🗺️ 高德专属行程地图
+              </span>
+              <h3 class="text-sm sm:text-base font-bold leading-snug">
+                用手机高德 App 扫码，一键打开专属行程地图
+              </h3>
+              <p class="text-xs text-blue-100 leading-relaxed">
+                已打包核心行程点位，扫码即可在手机高德查看路线与一键导航。
+              </p>
+              <div class="pt-1 flex flex-wrap items-center justify-center xl:justify-start gap-2">
+                <a
+                  id="amapDirectLink"
+                  href="#"
+                  class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white text-blue-700 hover:bg-blue-50 text-xs font-semibold transition"
+                >
+                  唤起高德 App
+                </a>
+                <button
+                  id="copyUriBtn"
+                  type="button"
+                  class="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white/15 hover:bg-white/25 text-white text-xs font-medium transition"
+                >
+                  复制地图链接
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- ================= 右栏（约 2/3 宽：col-span-8） ================= -->
+      <section id="rightColumn" class="right-col md:col-span-8 bg-white rounded-2xl shadow-sm border border-slate-200/90 overflow-hidden min-h-[600px] flex flex-col min-w-0">
+        <div class="px-5 sm:px-6 py-4 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <svg class="w-5 h-5 text-blue-600 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+            </svg>
+            <h2 class="text-base font-bold text-slate-900">行程方案</h2>
+          </div>
+          <span id="planStatusTag" class="text-xs font-medium text-slate-400">晴雨双方案 · 真实交通耗时核验</span>
+        </div>
+
+        <div class="p-5 sm:p-7 lg:p-8 flex-1 flex flex-col">
+          <!-- 生成前友好空状态（垂直居中，图标 + 一句提示，绝不留空洞） -->
+          <div id="planEmpty" class="flex-1 flex flex-col items-center justify-center text-center py-16 px-4">
+            <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-blue-50 to-indigo-100/80 text-blue-600 flex items-center justify-center shadow-2xs mb-4">
+              <svg class="w-8 h-8" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
+                <path stroke-linecap="round" stroke-linejoin="round" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
+              </svg>
+            </div>
+            <h3 class="text-base font-bold text-slate-700">
+              在左侧输入出行需求或点击示例，一键生成周末专属行程
+            </h3>
+            <p class="mt-2 text-xs sm:text-sm text-slate-400 max-w-md leading-relaxed">
+              Agent 将自动查询目的地天气、并行检索景点与路径耗时，在此逐字为您呈现「晴天主方案 + 雨天备选」时间轴与预算表。
+            </p>
+            <div class="mt-5 flex flex-wrap items-center justify-center gap-2 text-xs text-slate-500">
+              <span class="px-2.5 py-1 rounded-full bg-slate-100">🌤️ 实时天气决策</span>
+              <span class="px-2.5 py-1 rounded-full bg-slate-100">🚇 高德真实耗时</span>
+              <span class="px-2.5 py-1 rounded-full bg-slate-100">☔ 晴雨双套备选</span>
+              <span class="px-2.5 py-1 rounded-full bg-slate-100">📱 专属地图扫码</span>
+            </div>
+          </div>
+
+          <!-- 工具调用阶段（尚未开始流式输出正文前）的友好进度态 -->
+          <div id="planLoading" class="hidden flex-1 flex flex-col items-center justify-center text-center py-16 px-4">
+            <div class="w-14 h-14 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mb-4">
+              <svg class="w-7 h-7 animate-spin" fill="none" viewBox="0 0 24 24">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3.5"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+              </svg>
+            </div>
+            <p class="text-sm font-semibold text-slate-700" id="planLoadingHint">
+              正在并行调用高德地图工具核实空间与交通数据...
+            </p>
+            <p class="mt-1.5 text-xs text-slate-400">
+              空间信息收集完成后，最终行程将在此实时逐字流式呈现
+            </p>
+          </div>
+
+          <!-- Markdown 实时逐字流式渲染正文容器 -->
+          <article id="planContent" class="hidden markdown-body"></article>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- 页面底部固定免责提示 -->
+  <footer class="fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur border-t border-slate-200 py-2 px-4 text-center shadow-2xs">
+    <p class="text-xs text-slate-500">
+      行程中的票价、营业时间等信息由 AI 估算，请以官方实时信息为准
+    </p>
+  </footer>
+
+  <script>
+    // 高德官方 MCP 工具中英文名称对照
+    const TOOL_CN_NAMES = {
+      maps_weather: '天气实况与预报查询',
+      maps_text_search: '关键词景点/POI搜索',
+      maps_around_search: '周边地点搜索',
+      maps_search_detail: 'POI地点详情查询',
+      maps_geo: '地理编码（地址转坐标）',
+      maps_regeocode: '逆地理编码（坐标转地址）',
+      maps_direction_driving: '驾车路径与耗时规划',
+      maps_direction_walking: '步行路径与耗时规划',
+      maps_direction_transit_integrated: '公交地铁综合路径规划',
+      maps_bicycling: '骑行路径与耗时规划',
+      maps_direction_bicycling: '骑行路径与耗时规划',
+      maps_distance: '多点空间距离测量',
+      maps_ip_location: 'IP属地定位查询',
+      maps_schema_personal_map: '生成高德专属行程地图',
+      maps_schema_navi: '生成高德一键导航链接',
+      maps_schema_take_taxi: '生成高德打车链接'
+    };
+
+    const queryInput = document.getElementById('queryInput');
+    const planBtn = document.getElementById('planBtn');
+    const planBtnIcon = document.getElementById('planBtnIcon');
+    const planBtnSpinner = document.getElementById('planBtnSpinner');
+    const planBtnText = document.getElementById('planBtnText');
+    const exampleTags = document.querySelectorAll('.example-tag');
+
+    const errorBanner = document.getElementById('errorBanner');
+    const errorMessage = document.getElementById('errorMessage');
+
+    const agentPulseDot = document.getElementById('agentPulseDot');
+    const statRound = document.getElementById('statRound');
+    const statTools = document.getElementById('statTools');
+    const statElapsed = document.getElementById('statElapsed');
+    const thinkingBar = document.getElementById('thinkingBar');
+    const thinkingText = document.getElementById('thinkingText');
+
+    const timelineEmpty = document.getElementById('timelineEmpty');
+    const timelineList = document.getElementById('timelineList');
+    const timelineContainer = document.getElementById('timelineContainer');
+
+    const qrCard = document.getElementById('qrCard');
+    const qrCanvasWrap = document.getElementById('qrCanvasWrap');
+    const amapDirectLink = document.getElementById('amapDirectLink');
+    const copyUriBtn = document.getElementById('copyUriBtn');
+
+    const planEmpty = document.getElementById('planEmpty');
+    const planLoading = document.getElementById('planLoading');
+    const planLoadingHint = document.getElementById('planLoadingHint');
+    const planContent = document.getElementById('planContent');
+    const planStatusTag = document.getElementById('planStatusTag');
+
+    let isPlanning = false;
+    let timerInterval = null;
+    let planStartMs = 0;
+    let completedToolsCount = 0;
+    let startedToolsCount = 0;
+    let currentAmapUri = '';
+    let streamingMarkdown = '';
+    let renderFramePending = false;
+    const cardMap = new Map();
+
+    if (window.marked) {
+      marked.setOptions({
+        gfm: true,
+        breaks: true
+      });
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function getToolChineseName(toolName) {
+      return TOOL_CN_NAMES[toolName] || '高德空间智能工具';
+    }
+
+    function formatKeyParams(args) {
+      if (!args || typeof args !== 'object') return [];
+      const chips = [];
+      const priorityKeys = [
+        ['city', '城市'],
+        ['cityd', '目的城市'],
+        ['keywords', '关键词'],
+        ['address', '地址'],
+        ['origin', '起点'],
+        ['destination', '终点'],
+        ['location', '坐标'],
+        ['radius', '半径(m)'],
+        ['id', 'POI ID'],
+        ['orgName', '地图名'],
+        ['lineList', '路线数']
+      ];
+
+      for (const [key, label] of priorityKeys) {
+        if (args[key] !== undefined && args[key] !== null && args[key] !== '') {
+          let val = args[key];
+          if (Array.isArray(val)) {
+            val = `${val.length} 项`;
+          } else if (typeof val === 'object') {
+            val = JSON.stringify(val);
+          }
+          const strVal = String(val);
+          chips.push(`${label}: ${strVal.length > 32 ? strVal.slice(0, 32) + '...' : strVal}`);
+        }
+      }
+
+      if (chips.length === 0) {
+        for (const [k, v] of Object.entries(args).slice(0, 3)) {
+          let strVal = typeof v === 'object' ? JSON.stringify(v) : String(v);
+          if (strVal.length > 36) strVal = strVal.slice(0, 36) + '...';
+          chips.push(`${k}: ${strVal}`);
+        }
+      }
+      return chips;
+    }
+
+    function showError(msg) {
+      errorMessage.textContent = msg || '发生未知错误，请检查网络连接或后端日志后重试。';
+      errorBanner.classList.remove('hidden');
+    }
+
+    function hideError() {
+      errorBanner.classList.add('hidden');
+      errorMessage.textContent = '';
+    }
+
+    function setPlanningState(active) {
+      isPlanning = active;
+      planBtn.disabled = active;
+      queryInput.disabled = active;
+      exampleTags.forEach((btn) => {
+        btn.disabled = active;
+      });
+
+      if (active) {
+        planBtnIcon.classList.add('hidden');
+        planBtnSpinner.classList.remove('hidden');
+        planBtnText.textContent = '正在规划中...';
+        agentPulseDot.className = 'w-2.5 h-2.5 rounded-full bg-blue-600 animate-ping';
+      } else {
+        planBtnIcon.classList.remove('hidden');
+        planBtnSpinner.classList.add('hidden');
+        planBtnText.textContent = '开始规划';
+        agentPulseDot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-500';
+      }
+    }
+
+    function startElapsedTimer() {
+      stopElapsedTimer();
+      planStartMs = performance.now();
+      statElapsed.textContent = '0.0';
+      timerInterval = setInterval(() => {
+        const sec = ((performance.now() - planStartMs) / 1000).toFixed(1);
+        statElapsed.textContent = sec;
+      }, 100);
+    }
+
+    function stopElapsedTimer(finalSec) {
+      if (timerInterval) {
+        clearInterval(timerInterval);
+        timerInterval = null;
+      }
+      if (typeof finalSec === 'number') {
+        statElapsed.textContent = finalSec.toFixed(1);
+      }
+    }
+
+    function resetWorkspace() {
+      hideError();
+      cardMap.clear();
+      completedToolsCount = 0;
+      startedToolsCount = 0;
+      currentAmapUri = '';
+      streamingMarkdown = '';
+      renderFramePending = false;
+
+      statRound.textContent = '0';
+      statTools.textContent = '0';
+      statElapsed.textContent = '0.0';
+
+      timelineEmpty.classList.add('hidden');
+      timelineList.innerHTML = '';
+      timelineList.classList.remove('hidden');
+
+      thinkingBar.classList.remove('hidden');
+      thinkingText.textContent = '正在连接高德官方 MCP 并启动第 1 轮空间推理...';
+
+      qrCard.classList.add('hidden');
+      qrCanvasWrap.innerHTML = '';
+
+      planEmpty.classList.add('hidden');
+      planContent.classList.add('hidden');
+      planContent.classList.remove('streaming-cursor');
+      planContent.innerHTML = '';
+      planLoading.classList.remove('hidden');
+      planStatusTag.textContent = 'Agent 正在实时规划中...';
+    }
+
+    function enhanceRenderedHtml(container) {
+      // 为所有表格套上带边框横向滚动容器，超宽时可左右滑动
+      container.querySelectorAll('table').forEach((table) => {
+        if (!table.parentElement || !table.parentElement.classList.contains('table-wrapper')) {
+          const wrapper = document.createElement('div');
+          wrapper.className = 'table-wrapper custom-scrollbar';
+          table.parentNode.insertBefore(wrapper, table);
+          wrapper.appendChild(table);
+        }
+      });
+
+      // 外部 http(s) 链接新标签页打开
+      container.querySelectorAll('a').forEach((link) => {
+        const href = link.getAttribute('href') || '';
+        if (href.startsWith('http://') || href.startsWith('https://')) {
+          link.setAttribute('target', '_blank');
+          link.setAttribute('rel', 'noopener noreferrer');
+        }
+      });
+    }
+
+    function stripAmapUriForDisplay(mdText) {
+      if (!mdText) return '';
+      return mdText
+        .replace(/\[([^\]]*)\]\(\s*amapuri:\/\/[^\s)]*\s*\)/gi, (_, label) =>
+          label && !/amapuri:\/\//i.test(label) ? label : '高德专属行程地图（请扫描左侧二维码打开）'
+        )
+        .replace(/`\s*amapuri:\/\/[^`]*`/gi, '')
+        .replace(/<\s*amapuri:\/\/[^>]*>/gi, '')
+        .replace(/amapuri:\/\/[^\s"'`<>)\]]+/gi, '');
+    }
+
+    // 使用 requestAnimationFrame 节流实时渲染流式 Markdown
+    function scheduleStreamRender(isFinal = false) {
+      if (isFinal) {
+        renderFramePending = false;
+        const rawMd = stripAmapUriForDisplay(streamingMarkdown).trim() || '（未生成行程内容）';
+        planContent.innerHTML = window.marked
+          ? marked.parse(rawMd)
+          : `<pre class="whitespace-pre-wrap">${escapeHtml(rawMd)}</pre>`;
+        enhanceRenderedHtml(planContent);
+        planContent.classList.remove('streaming-cursor');
+        planEmpty.classList.add('hidden');
+        planLoading.classList.add('hidden');
+        planContent.classList.remove('hidden');
+        return;
+      }
+
+      if (renderFramePending) return;
+      renderFramePending = true;
+      requestAnimationFrame(() => {
+        renderFramePending = false;
+        const cleanMd = stripAmapUriForDisplay(streamingMarkdown);
+        if (!cleanMd) return;
+        planContent.innerHTML = window.marked
+          ? marked.parse(cleanMd)
+          : `<pre class="whitespace-pre-wrap">${escapeHtml(cleanMd)}</pre>`;
+        enhanceRenderedHtml(planContent);
+        planContent.classList.add('streaming-cursor');
+        planEmpty.classList.add('hidden');
+        planLoading.classList.add('hidden');
+        planContent.classList.remove('hidden');
+      });
+    }
+
+    function handleAnswerDelta(deltaText) {
+      if (!deltaText) return;
+      streamingMarkdown += deltaText;
+      thinkingText.textContent = '正在流式生成最终行程方案...';
+      planStatusTag.textContent = '✍️ 正在逐字生成行程方案...';
+      scheduleStreamRender(false);
+    }
+
+    function handleAnswerReset() {
+      streamingMarkdown = '';
+      renderFramePending = false;
+      planContent.innerHTML = '';
+      planContent.classList.remove('streaming-cursor');
+      planContent.classList.add('hidden');
+      planLoading.classList.remove('hidden');
+    }
+
+    function handleToolStart(evt) {
+      startedToolsCount += 1;
+      statTools.textContent = String(startedToolsCount);
+
+      const cardKey = evt.tool_call_id || `step_${evt.step}`;
+      const cnName = getToolChineseName(evt.tool_name);
+      const paramChips = formatKeyParams(evt.arguments);
+
+      const li = document.createElement('li');
+      li.className = 'ml-4 transition-all duration-200';
+      li.dataset.status = 'running';
+
+      const chipsHtml = paramChips.length
+        ? `<div class="mt-1.5 flex flex-wrap gap-1">${paramChips
+            .map(
+              (c) =>
+                `<span class="inline-block text-[11px] bg-slate-100 text-slate-600 px-1.5 py-0.5 rounded border border-slate-200/80">${escapeHtml(
+                  c
+                )}</span>`
+            )
+            .join('')}</div>`
+        : '';
+
+      li.innerHTML = `
+        <span data-node-dot class="absolute -left-[9px] mt-3 w-4 h-4 rounded-full bg-blue-100 border-2 border-blue-600 flex items-center justify-center">
+          <span class="w-1.5 h-1.5 rounded-full bg-blue-600 animate-ping"></span>
+        </span>
+        <div data-card-box class="rounded-xl border border-blue-200 bg-blue-50/40 p-3 shadow-2xs transition-all">
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="text-[11px] font-bold text-slate-400">#${String(evt.step || startedToolsCount).padStart(2, '0')}</span>
+                <span class="text-xs font-bold text-slate-800">${escapeHtml(cnName)}</span>
+              </div>
+              <p class="text-[10px] font-mono text-slate-400 truncate">${escapeHtml(evt.tool_name)}</p>
+            </div>
+            <div data-badge class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-100 text-blue-700 shrink-0">
+              <svg class="w-3 h-3 animate-spin" fill="none" viewBox="0 0 24 24">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+              </svg>
+              <span>执行中</span>
+            </div>
+          </div>
+          ${chipsHtml}
+          <p data-summary class="hidden mt-1.5 pt-1.5 border-t border-slate-100 text-[11px] text-slate-600 leading-relaxed"></p>
+        </div>
+      `;
+
+      timelineList.appendChild(li);
+      cardMap.set(cardKey, li);
+      timelineContainer.scrollTop = timelineContainer.scrollHeight;
+      if (planContent.classList.contains('hidden')) {
+        planLoadingHint.textContent = `正在并行调用高德工具：${cnName}（${evt.tool_name}）...`;
+      }
+    }
+
+    function handleToolEnd(evt) {
+      completedToolsCount += 1;
+      const cardKey = evt.tool_call_id || `step_${evt.step}`;
+      let li = cardMap.get(cardKey);
+      if (!li) {
+        handleToolStart(evt);
+        li = cardMap.get(cardKey);
+      }
+
+      const isSuccess = Boolean(evt.success);
+      li.dataset.status = isSuccess ? 'success' : 'error';
+
+      const dot = li.querySelector('[data-node-dot]');
+      const box = li.querySelector('[data-card-box]');
+      const badge = li.querySelector('[data-badge]');
+      const summaryEl = li.querySelector('[data-summary]');
+      const durText = typeof evt.duration_sec === 'number' ? `${evt.duration_sec.toFixed(2)}s` : '';
+
+      if (isSuccess) {
+        dot.className =
+          'absolute -left-[9px] mt-3 w-4 h-4 rounded-full bg-emerald-100 border-2 border-emerald-500 flex items-center justify-center';
+        dot.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>';
+        box.className = 'rounded-xl border border-slate-200 bg-white p-3 shadow-2xs transition-all';
+        badge.className =
+          'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0';
+        badge.innerHTML = `<span>✓ 成功</span>${durText ? `<span class="text-emerald-600/80">· ${escapeHtml(durText)}</span>` : ''}`;
+      } else {
+        dot.className =
+          'absolute -left-[9px] mt-3 w-4 h-4 rounded-full bg-amber-100 border-2 border-amber-500 flex items-center justify-center';
+        dot.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span>';
+        box.className = 'rounded-xl border border-amber-200 bg-amber-50/40 p-3 shadow-2xs transition-all';
+        badge.className =
+          'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800 border border-amber-200 shrink-0';
+        badge.innerHTML = `<span>! 失败</span>${durText ? `<span>· ${escapeHtml(durText)}</span>` : ''}`;
+      }
+
+      if (evt.summary) {
+        summaryEl.textContent = evt.summary;
+        summaryEl.classList.remove('hidden');
+      }
+      timelineContainer.scrollTop = timelineContainer.scrollHeight;
+    }
+
+    // 在时间线末尾插入本次规划的分项耗时统计卡片
+    function appendTimelineTimingSummary(evt) {
+      const totalSec = Number(evt.total_duration_sec ?? 0).toFixed(2);
+      const roundsUsed = evt.rounds_used ?? 0;
+      const toolCalls = evt.total_tool_calls ?? completedToolsCount;
+      const llmSec = Number(evt.llm_duration_sec ?? 0).toFixed(2);
+      const toolSec = Number(evt.tool_duration_sec ?? 0).toFixed(2);
+
+      const li = document.createElement('li');
+      li.className = 'ml-4';
+      li.id = 'timelineSummaryCard';
+      li.innerHTML = `
+        <span class="absolute -left-[9px] mt-3 w-4 h-4 rounded-full bg-indigo-100 border-2 border-indigo-600 flex items-center justify-center">
+          <span class="w-1.5 h-1.5 rounded-full bg-indigo-600"></span>
+        </span>
+        <div class="rounded-xl border border-indigo-200 bg-gradient-to-br from-indigo-50/80 to-blue-50/60 p-3.5 text-xs text-slate-700 space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="font-bold text-indigo-900">⏱️ 执行耗时统计</span>
+            <span class="px-2 py-0.5 rounded-full bg-indigo-600 text-white font-semibold text-[11px]">总耗时 ${escapeHtml(totalSec)}s</span>
+          </div>
+          <div class="grid grid-cols-2 gap-1.5 pt-1 text-[11px]">
+            <div class="bg-white/85 rounded-lg px-2.5 py-1.5 border border-indigo-100">
+              <span class="text-slate-400 block">模型轮数</span>
+              <span class="font-bold text-slate-800">${escapeHtml(roundsUsed)} 轮</span>
+            </div>
+            <div class="bg-white/85 rounded-lg px-2.5 py-1.5 border border-indigo-100">
+              <span class="text-slate-400 block">工具调用次数</span>
+              <span class="font-bold text-slate-800">${escapeHtml(toolCalls)} 次</span>
+            </div>
+            <div class="bg-white/85 rounded-lg px-2.5 py-1.5 border border-indigo-100">
+              <span class="text-slate-400 block">模型思考/生成总耗时</span>
+              <span class="font-bold text-blue-700">${escapeHtml(llmSec)} 秒</span>
+            </div>
+            <div class="bg-white/85 rounded-lg px-2.5 py-1.5 border border-indigo-100">
+              <span class="text-slate-400 block">工具执行总耗时</span>
+              <span class="font-bold text-emerald-700">${escapeHtml(toolSec)} 秒</span>
+            </div>
+          </div>
+        </div>
+      `;
+      timelineList.appendChild(li);
+      timelineContainer.scrollTop = timelineContainer.scrollHeight;
+    }
+
+    function extractAndRenderAmapQR(markdownText, explicitUri) {
+      let uri = explicitUri || '';
+      if (!uri && markdownText) {
+        const match = markdownText.match(/amapuri:\/\/[^\s"'`<>)\]]+/i);
+        if (match) {
+          uri = match[0];
+        }
+      }
+      if (!uri) {
+        qrCard.classList.add('hidden');
+        return;
+      }
+
+      currentAmapUri = uri;
+      amapDirectLink.href = uri;
+      qrCanvasWrap.innerHTML = '';
+
+      try {
+        if (window.QRCode && typeof window.QRCode.toCanvas === 'function') {
+          const canvas = document.createElement('canvas');
+          window.QRCode.toCanvas(
+            canvas,
+            uri,
+            {
+              width: 140,
+              margin: 1,
+              errorCorrectionLevel: 'L',
+              color: {
+                dark: '#0f172a',
+                light: '#ffffff'
+              }
+            },
+            (err) => {
+              if (err) console.error('QRCode toCanvas error:', err);
+            }
+          );
+          qrCanvasWrap.appendChild(canvas);
+          qrCard.classList.remove('hidden');
+        } else if (window.QRCode) {
+          const level = window.QRCode.CorrectLevel ? window.QRCode.CorrectLevel.L : 1;
+          new window.QRCode(qrCanvasWrap, {
+            text: uri,
+            width: 140,
+            height: 140,
+            colorDark: '#0f172a',
+            colorLight: '#ffffff',
+            correctLevel: level
+          });
+          qrCard.classList.remove('hidden');
+        }
+      } catch (qrErr) {
+        console.error('生成二维码失败:', qrErr);
+      }
+    }
+
+    function markRunningCardsInterrupted() {
+      timelineList.querySelectorAll('li[data-status="running"]').forEach((li) => {
+        li.dataset.status = 'interrupted';
+        const badge = li.querySelector('[data-badge]');
+        if (badge) {
+          badge.className =
+            'inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-500 shrink-0';
+          badge.textContent = '已中止';
+        }
+      });
+    }
+
+    function handleStreamEvent(evt) {
+      if (!evt || typeof evt !== 'object') return;
+
+      switch (evt.type) {
+        case 'round_start':
+          statRound.textContent = String(evt.round || 1);
+          thinkingBar.classList.remove('hidden');
+          thinkingText.textContent = `第 ${evt.round} 轮：正在调度空间数据或生成方案...`;
+          if (planContent.classList.contains('hidden')) {
+            planLoadingHint.textContent = `正在进行第 ${evt.round} 轮空间智能推理...`;
+          }
+          break;
+
+        case 'tool_start':
+          handleToolStart(evt);
+          break;
+
+        case 'tool_end':
+          handleToolEnd(evt);
+          break;
+
+        case 'answer_delta':
+          handleAnswerDelta(evt.delta);
+          break;
+
+        case 'answer_reset':
+          handleAnswerReset();
+          break;
+
+        case 'final':
+          thinkingBar.classList.add('hidden');
+          if (typeof evt.rounds_used === 'number') {
+            statRound.textContent = String(evt.rounds_used);
+          }
+          if (typeof evt.total_tool_calls === 'number') {
+            statTools.textContent = String(evt.total_tool_calls);
+          }
+          stopElapsedTimer(evt.total_duration_sec);
+
+          if (evt.answer) {
+            streamingMarkdown = evt.answer;
+          }
+          scheduleStreamRender(true);
+
+          planStatusTag.textContent = `✓ 规划完成 · 总耗时 ${Number(evt.total_duration_sec ?? 0).toFixed(1)} 秒`;
+          appendTimelineTimingSummary(evt);
+          extractAndRenderAmapQR(streamingMarkdown, evt.amap_uri);
+          break;
+
+        case 'error':
+          thinkingBar.classList.add('hidden');
+          stopElapsedTimer();
+          markRunningCardsInterrupted();
+          planContent.classList.remove('streaming-cursor');
+          planLoading.classList.add('hidden');
+          if (!streamingMarkdown) {
+            planEmpty.classList.remove('hidden');
+          }
+          planStatusTag.textContent = '规划中断';
+          showError(evt.message || '规划过程中发生错误，请稍后重试。');
+          break;
+      }
+    }
+
+    async function startPlanning() {
+      if (isPlanning) return;
+
+      const query = queryInput.value.trim();
+      if (!query) {
+        showError('请先输入您的出行需求，或者点击下方的示例按钮快速填入。');
+        queryInput.focus();
+        return;
+      }
+
+      resetWorkspace();
+      setPlanningState(true);
+      startElapsedTimer();
+
+      let receivedFinalOrError = false;
+
+      try {
+        const response = await fetch('/api/plan/stream', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream'
+          },
+          body: JSON.stringify({ query })
+        });
+
+        if (!response.ok) {
+          let detail = `服务器返回错误状态码（HTTP ${response.status}）`;
+          try {
+            const errJson = await response.json();
+            if (errJson && errJson.detail) {
+              detail = typeof errJson.detail === 'string' ? errJson.detail : JSON.stringify(errJson.detail);
+            }
+          } catch (_) {}
+          throw new Error(detail);
+        }
+
+        if (!response.body) {
+          throw new Error('浏览器不支持流式响应读取，请使用现代浏览器访问。');
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let sseBuffer = '';
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+
+          sseBuffer += decoder.decode(value, { stream: true });
+          const frames = sseBuffer.split(/\r?\n\r?\n/);
+          sseBuffer = frames.pop() || '';
+
+          for (const frame of frames) {
+            const lines = frame.split(/\r?\n/);
+            const dataLines = [];
+            for (const line of lines) {
+              if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
+            if (dataLines.length > 0) {
+              const jsonStr = dataLines.join('\n');
+              try {
+                const payload = JSON.parse(jsonStr);
+                if (payload.type === 'final' || payload.type === 'error') {
+                  receivedFinalOrError = true;
+                }
+                handleStreamEvent(payload);
+              } catch (parseErr) {
+                console.warn('SSE JSON 解析跳过异常帧:', parseErr);
+              }
+            }
+          }
+        }
+
+        if (!receivedFinalOrError) {
+          throw new Error('流式连接提前结束，未收到完整行程结果，请检查网络或大模型配置后重试。');
+        }
+      } catch (err) {
+        thinkingBar.classList.add('hidden');
+        stopElapsedTimer();
+        markRunningCardsInterrupted();
+        planContent.classList.remove('streaming-cursor');
+        planLoading.classList.add('hidden');
+        if (!streamingMarkdown) {
+          planEmpty.classList.remove('hidden');
+        }
+        planStatusTag.textContent = '请求失败';
+        showError(err.message || '网络请求失败，请确认后端服务已启动（uvicorn backend.main:app --reload --port 8000）。');
+      } finally {
+        stopElapsedTimer();
+        setPlanningState(false);
+      }
+    }
+
+    exampleTags.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (isPlanning) return;
+        const sampleQuery = btn.getAttribute('data-query') || '';
+        queryInput.value = sampleQuery;
+        hideError();
+        queryInput.focus();
+      });
+    });
+
+    planBtn.addEventListener('click', startPlanning);
+    queryInput.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        startPlanning();
+      }
+    });
+
+    copyUriBtn.addEventListener('click', async () => {
+      if (!currentAmapUri) return;
+      try {
+        await navigator.clipboard.writeText(currentAmapUri);
+        const oldText = copyUriBtn.textContent;
+        copyUriBtn.textContent = '✓ 已复制地图链接';
+        setTimeout(() => {
+          copyUriBtn.textContent = oldText;
+        }, 2000);
+      } catch (_) {
+        showError('浏览器剪贴板权限受限，请直接用手机高德 App 扫描二维码打开。');
+      }
+    });
+  </script>
+</body>
+</html>

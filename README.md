@@ -1,8 +1,19 @@
-# Weekend Trip Agent（高德空间智能周末亲子出行 Agent）
+# 周末出行 AI 规划师（Weekend Trip Agent）
 
-基于 **高德开放平台官方 MCP Server（Streamable HTTP）** 与 **OpenAI 兼容 Tool Calling 大模型** 构建的周末亲子出行空间智能 Agent 项目。当前已完成：
-- **Step 1**：项目骨架搭建与高德 MCP Server 连通性验证
+基于 **高德开放平台官方 MCP Server（Streamable HTTP）** 与 **OpenAI 兼容 Tool Calling 大模型** 构建的周末亲子 / 休闲出行空间智能 Agent 项目。
+
+当前已完成全部核心模块：
+- **Step 1**：项目骨架搭建与高德官方 MCP Server 连通性验证
 - **Step 2**：大模型 Tool Calling 编排引擎（`TripAgent` ReAct 循环 + 调用链路 Trace 记录）
+- **Step 3**：同轮多工具并行加速 + FastAPI SSE 流式后端 + 单文件双栏实时交互网页（含高德专属地图扫码二维码）
+
+## 页面效果预览（截图占位）
+
+> 后续可将实测截图放入 `docs/screenshots/` 目录并替换下方占位路径：
+
+| 实时调用链路与双栏首页 | 完整行程方案与高德专属地图二维码 |
+| :---: | :---: |
+| `![首页与调用链路占位](docs/screenshots/agent-trace.png)` | `![行程方案与二维码占位](docs/screenshots/trip-plan-qrcode.png)` |
 
 ## 目录结构
 
@@ -11,10 +22,13 @@ weekend-trip-agent/
 ├── backend/
 │   ├── __init__.py
 │   ├── amap_mcp_client.py   # 高德官方 Streamable HTTP MCP 客户端封装
-│   └── agent.py             # 大模型 Tool Calling 编排引擎（TripAgent / ReAct 循环）
+│   ├── agent.py             # 大模型 Tool Calling 编排引擎（ReAct + asyncio.gather 并行调用 + 流式事件）
+│   └── main.py              # FastAPI 服务（托管前端首页 + SSE 实时流式规划接口 + 健康检查）
+├── frontend/
+│   └── index.html           # 单文件响应式前端（Tailwind CDN + marked.js + qrcode.js，免 npm 构建）
 ├── scripts/
 │   ├── test_amap_mcp.py     # 第 1 步：高德 MCP 连通性、天气查询与亲子 POI 搜索测试脚本
-│   └── test_agent.py        # 第 2 步：一句话需求端到端出行规划与调用链路打印测试脚本
+│   └── test_agent.py        # 第 2 步：终端一句话需求端到端出行规划测试脚本
 ├── .env.example             # 环境变量模板
 ├── .gitignore               # Git 忽略规则
 ├── requirements.txt         # Python 依赖清单
@@ -32,7 +46,7 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-> 若未激活虚拟环境，也可直接使用 `.\.venv\Scripts\python.exe` 运行命令。
+> 若未激活虚拟环境，也可直接使用 `.\.venv\Scripts\python.exe` 运行后续命令。
 
 ### 2. 安装项目依赖
 
@@ -42,53 +56,51 @@ python -m venv .venv
 
 ### 3. 配置 `.env` 密钥
 
-如果是首次克隆项目，先复制环境变量模板（当前目录已预建 `.env`，可直接编辑）：
+首次使用时，复制环境变量模板并填入真实密钥：
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-打开 `.env` 文件，填入你在[高德开放平台](https://lbs.amap.com/)申请的 **Web 服务** 类型 API Key，以及支持 Function Calling（Tool Calling）的大模型配置（如 DeepSeek、通义千问 DashScope、OpenAI 等）：
+编辑项目根目录下的 `.env` 文件：
 
 ```env
 # 高德开放平台 Web 服务 API Key
 AMAP_API_KEY=你的高德Web服务Key
 
-# 大模型配置（OpenAI 兼容接口）
+# 大模型配置（OpenAI 兼容接口，如 DeepSeek / 通义千问 / OpenAI 等）
 LLM_API_KEY=你的大模型API_Key
 LLM_BASE_URL=https://api.deepseek.com
-LLM_MODEL=deepseek-chat
+LLM_MODEL=deepseek-v4-pro
+# 大模型思考模式（disabled 默认关闭以大幅提速 / enabled 开启深度思考）
+LLM_THINKING=disabled
 ```
 
-> **安全说明**：所有密钥统一从 `.env` 读取，终端日志与工具调用轨迹（Trace）均自动脱敏，不会打印任何 Key 明文。
+> **安全说明**：所有密钥仅从 `.env` 读取，前端代码、SSE 推送事件与终端日志均自动脱敏，不会暴露任何 Key 明文。
 
-### 4. 运行第 1 步验证：高德 MCP 连通性测试
+### 4. 启动网页服务（推荐）
+
+在项目根目录执行以下命令启动 FastAPI 服务：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/test_amap_mcp.py
+.\.venv\Scripts\uvicorn.exe backend.main:app --reload --port 8000
 ```
 
-脚本将依次验证并输出中文日志：
-1. 连接高德官方 Streamable HTTP MCP Server 并列出全部可用工具；
-2. 调用天气工具查询 **深圳** 天气；
-3. 调用 POI 搜索工具检索 **深圳南山区 亲子公园** 并打印前 3 条结果。
+（若已执行 `.\.venv\Scripts\Activate.ps1` 激活虚拟环境，可直接运行：`uvicorn backend.main:app --reload --port 8000`）
 
-### 5. 运行第 2 步验证：大模型 Tool Calling 出行规划测试
+启动后在浏览器访问：
+- **网页端主页**：http://localhost:8000
+- **健康检查接口**：http://localhost:8000/api/health
 
-直接运行默认一句话亲子出行测试（「这周六我带 6 岁孩子从深圳高新园地铁站出发，预算 500 元以内，不想太累，帮我安排一天」）：
+在网页中点击任意示例需求标签或输入自定义出行需求，点击 **「开始规划」**，即可在左栏实时观看 Agent 并行调用高德工具链，在右栏查看「晴天主方案 + 雨天备选」时间轴行程，并用手机高德 App 扫描二维码一键打开专属行程地图。
 
-```powershell
-.\.venv\Scripts\python.exe scripts/test_agent.py
-```
+### 5. 命令行独立验证脚本（可选）
 
-你也可以在命令后面传入任意自定义的一句话出行需求：
-
-```powershell
-.\.venv\Scripts\python.exe scripts/test_agent.py "这周日带父母从广州体育西路出发，预算600元，节奏轻松一点，帮我安排一天"
-```
-
-脚本将依次展示：
-1. 启动时从高德 MCP Server 自动拉取并转换为 OpenAI `tools` 格式的工具数量；
-2. ReAct 循环中每一步调用的高德工具名称、传入参数、单次耗时与结果摘要；
-3. 调用链路（Trace）汇总统计；
-4. 包含 **目的地天气 + 晴天主方案 + 雨天备选方案 + 真实核实交通耗时 + 预算估算 + 高德专属地图链接** 的完整时间轴行程。
+- **验证高德 MCP 连通性（Step 1）**：
+  ```powershell
+  .\.venv\Scripts\python.exe scripts/test_amap_mcp.py
+  ```
+- **终端测试 Agent 编排引擎（Step 2）**：
+  ```powershell
+  .\.venv\Scripts\python.exe scripts/test_agent.py
+  ```

@@ -151,9 +151,11 @@ async def run_agent_test(user_query: str) -> int:
             trace = result["trace"]
             _print_section("3. Agent 调用链路统计（Trace 汇总）")
             print(
-                f"📊 共经过 {result['rounds_used']} 轮大模型推理，"
-                f"累计调用 {len(trace)} 次高德 MCP 工具，"
-                f"总耗时 {result['total_duration_sec']:.2f} 秒："
+                f"📊 总耗时 {result['total_duration_sec']:.2f} 秒 | "
+                f"模型轮数 {result['rounds_used']} 轮 | "
+                f"工具调用 {len(trace)} 次 | "
+                f"模型思考/生成耗时 {result.get('llm_duration_sec', 0):.2f} 秒 | "
+                f"工具总耗时 {result.get('tool_duration_sec', 0):.2f} 秒："
             )
             for t in trace:
                 args_brief = json.dumps(t["arguments"], ensure_ascii=False)

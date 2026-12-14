@@ -76,13 +76,39 @@ class AmapMCPClient:
         """当前是否已建立活跃的 MCP 会话连接。"""
         return self._session is not None
 
-    def _open_streamable_transport(self) -> Any:
+    def _create_managed_http_client(self) -> Any | None:
+        """为高德国内 MCP 端点创建直连 HTTP 客户端（默认绕过本机海外系统代理，提升并发稳定性与速度）。"""
+        if self._http_client is not None:
+            return None
+        use_proxy = os.getenv("AMAP_USE_PROXY", "").strip().lower() in {"1", "true", "yes"}
+        if use_proxy:
+            return None
+        try:
+            import httpx2  # mcp 2.x 底层依赖
+
+            return httpx2.AsyncClient(
+                trust_env=False,
+                timeout=httpx2.Timeout(30.0, read=300.0),
+            )
+        except ImportError:
+            try:
+                import httpx  # mcp 1.x 兼容回退
+
+                return httpx.AsyncClient(
+                    trust_env=False,
+                    timeout=httpx.Timeout(30.0, read=300.0),
+                )
+            except ImportError:
+                return None
+
+    def _open_streamable_transport(self, active_http_client: Any | None = None) -> Any:
         """构造 Streamable HTTP 传输上下文管理器（兼容 mcp 1.x 与 2.x）。"""
         kwargs: dict[str, Any] = {}
-        if self._http_client is not None:
-            kwargs["http_client"] = self._http_client
-        # mcp 2.x 默认关闭时发送 DELETE 请求（若远端网关不响应 DELETE 会阻塞等待超时），禁用以实现秒级断开
+        chosen_client = active_http_client if active_http_client is not None else self._http_client
         sig_params = inspect.signature(streamable_http_client).parameters
+        if chosen_client is not None and "http_client" in sig_params:
+            kwargs["http_client"] = chosen_client
+        # mcp 2.x 默认关闭时发送 DELETE 请求（若远端网关不响应 DELETE 会阻塞等待超时），禁用以实现秒级断开
         if "terminate_on_close" in sig_params:
             kwargs["terminate_on_close"] = False
         return streamable_http_client(self.endpoint_url, **kwargs)
@@ -92,8 +118,11 @@ class AmapMCPClient:
             raise RuntimeError("AmapMCPClient 已处于连接状态，请勿重复进入上下文。")
 
         async with AsyncExitStack() as stack:
+            managed_client = self._create_managed_http_client()
+            if managed_client is not None:
+                await stack.enter_async_context(managed_client)
             transport_streams = await stack.enter_async_context(
-                self._open_streamable_transport()
+                self._open_streamable_transport(active_http_client=managed_client)
             )
             # 兼容 mcp 2.x (read_stream, write_stream) 与 mcp 1.x (read_stream, write_stream, get_session_id)
             read_stream, write_stream = transport_streams[0], transport_streams[1]
@@ -124,8 +153,11 @@ class AmapMCPClient:
             return
 
         async with AsyncExitStack() as temp_stack:
+            managed_client = self._create_managed_http_client()
+            if managed_client is not None:
+                await temp_stack.enter_async_context(managed_client)
             transport_streams = await temp_stack.enter_async_context(
-                self._open_streamable_transport()
+                self._open_streamable_transport(active_http_client=managed_client)
             )
             read_stream, write_stream = transport_streams[0], transport_streams[1]
             session = await temp_stack.enter_async_context(
