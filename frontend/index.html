@@ -416,60 +416,91 @@
       </aside>
 
       <!-- ================= 右栏（约 2/3 宽：col-span-8） ================= -->
-      <section id="rightColumn" class="right-col md:col-span-8 bg-white rounded-2xl shadow-sm border border-slate-200/90 overflow-hidden min-h-[600px] flex flex-col min-w-0">
-        <div class="px-5 sm:px-6 py-4 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <svg class="w-5 h-5 text-blue-600 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-            </svg>
-            <h2 class="text-base font-bold text-slate-900">行程方案</h2>
-          </div>
-          <span id="planStatusTag" class="text-xs font-medium text-slate-400">晴雨双方案 · 真实交通耗时核验</span>
-        </div>
-
-        <div class="p-5 sm:p-7 lg:p-8 flex-1 flex flex-col">
-          <!-- 生成前友好空状态（垂直居中，图标 + 一句提示，绝不留空洞） -->
-          <div id="planEmpty" class="flex-1 flex flex-col items-center justify-center text-center py-16 px-4">
-            <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-blue-50 to-indigo-100/80 text-blue-600 flex items-center justify-center shadow-2xs mb-4">
-              <svg class="w-8 h-8" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
-                <path stroke-linecap="round" stroke-linejoin="round" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
+      <div id="rightColumn" class="right-col md:col-span-8 space-y-5 min-w-0 flex flex-col">
+        <!-- 行程交互式高德网页地图卡片（收到 map_data 且配置了 AMAP_JS_KEY 时显示） -->
+        <section
+          id="webMapCard"
+          class="hidden bg-white rounded-2xl shadow-sm border border-slate-200/90 overflow-hidden"
+        >
+          <div class="px-5 py-3.5 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <svg class="w-5 h-5 text-blue-600 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M9 20l-5.447-2.724A1 1 0 013 16.382V5.618a1 1 0 011.447-.894L9 7m0 13l6-3m-6 3V7m6 10l4.553 2.276A1 1 0 0021 18.382V7.618a1 1 0 00-.553-.894L15 4m0 13V4m0 0L9 7" />
               </svg>
+              <h2 id="webMapTitle" class="text-sm sm:text-base font-bold text-slate-900 truncate">
+                行程路线地图
+              </h2>
             </div>
-            <h3 class="text-base font-bold text-slate-700">
-              在左侧输入出行需求或点击示例，一键生成周末专属行程
-            </h3>
-            <p class="mt-2 text-xs sm:text-sm text-slate-400 max-w-md leading-relaxed">
-              Agent 将自动查询目的地天气、并行检索景点与路径耗时，在此逐字为您呈现「晴天主方案 + 雨天备选」时间轴与预算表。
-            </p>
-            <div class="mt-5 flex flex-wrap items-center justify-center gap-2 text-xs text-slate-500">
-              <span class="px-2.5 py-1 rounded-full bg-slate-100">🌤️ 实时天气决策</span>
-              <span class="px-2.5 py-1 rounded-full bg-slate-100">🚇 高德真实耗时</span>
-              <span class="px-2.5 py-1 rounded-full bg-slate-100">☔ 晴雨双套备选</span>
-              <span class="px-2.5 py-1 rounded-full bg-slate-100">📱 专属地图扫码</span>
+            <div class="flex flex-wrap items-center gap-2">
+              <div id="webMapLegend" class="flex flex-wrap items-center gap-2 text-xs"></div>
+              <button
+                id="fitMapViewBtn"
+                type="button"
+                class="text-xs px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 transition"
+              >
+                视野居中
+              </button>
             </div>
           </div>
+          <div id="amapContainer" class="w-full bg-slate-100" style="height: 360px;"></div>
+        </section>
 
-          <!-- 工具调用阶段（尚未开始流式输出正文前）的友好进度态 -->
-          <div id="planLoading" class="hidden flex-1 flex flex-col items-center justify-center text-center py-16 px-4">
-            <div class="w-14 h-14 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mb-4">
-              <svg class="w-7 h-7 animate-spin" fill="none" viewBox="0 0 24 24">
-                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3.5"></circle>
-                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+        <!-- 行程方案正文卡片 -->
+        <section class="bg-white rounded-2xl shadow-sm border border-slate-200/90 overflow-hidden min-h-[600px] flex flex-col">
+          <div class="px-5 sm:px-6 py-4 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <svg class="w-5 h-5 text-blue-600 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
               </svg>
+              <h2 class="text-base font-bold text-slate-900">行程方案</h2>
             </div>
-            <p class="text-sm font-semibold text-slate-700" id="planLoadingHint">
-              正在并行调用高德地图工具核实空间与交通数据...
-            </p>
-            <p class="mt-1.5 text-xs text-slate-400">
-              空间信息收集完成后，最终行程将在此实时逐字流式呈现
-            </p>
+            <span id="planStatusTag" class="text-xs font-medium text-slate-400">晴雨双方案 · 真实交通耗时核验</span>
           </div>
 
-          <!-- Markdown 实时逐字流式渲染正文容器 -->
-          <article id="planContent" class="hidden markdown-body"></article>
-        </div>
-      </section>
+          <div class="p-5 sm:p-7 lg:p-8 flex-1 flex flex-col">
+            <!-- 生成前友好空状态（垂直居中，图标 + 一句提示，绝不留空洞） -->
+            <div id="planEmpty" class="flex-1 flex flex-col items-center justify-center text-center py-16 px-4">
+              <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-blue-50 to-indigo-100/80 text-blue-600 flex items-center justify-center shadow-2xs mb-4">
+                <svg class="w-8 h-8" fill="none" stroke="currentColor" stroke-width="1.7" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z" />
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z" />
+                </svg>
+              </div>
+              <h3 class="text-base font-bold text-slate-700">
+                在左侧输入出行需求或点击示例，一键生成周末专属行程
+              </h3>
+              <p class="mt-2 text-xs sm:text-sm text-slate-400 max-w-md leading-relaxed">
+                Agent 将自动查询目的地天气、并行检索景点与路径耗时，在此逐字为您呈现「晴天主方案 + 雨天备选」时间轴与预算表。
+              </p>
+              <div class="mt-5 flex flex-wrap items-center justify-center gap-2 text-xs text-slate-500">
+                <span class="px-2.5 py-1 rounded-full bg-slate-100">🌤️ 实时天气决策</span>
+                <span class="px-2.5 py-1 rounded-full bg-slate-100">🚇 高德真实耗时</span>
+                <span class="px-2.5 py-1 rounded-full bg-slate-100">☔ 晴雨双套备选</span>
+                <span class="px-2.5 py-1 rounded-full bg-slate-100">📱 专属地图扫码</span>
+              </div>
+            </div>
+
+            <!-- 工具调用阶段（尚未开始流式输出正文前）的友好进度态 -->
+            <div id="planLoading" class="hidden flex-1 flex flex-col items-center justify-center text-center py-16 px-4">
+              <div class="w-14 h-14 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mb-4">
+                <svg class="w-7 h-7 animate-spin" fill="none" viewBox="0 0 24 24">
+                  <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3.5"></circle>
+                  <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+                </svg>
+              </div>
+              <p class="text-sm font-semibold text-slate-700" id="planLoadingHint">
+                正在并行调用高德地图工具核实空间与交通数据...
+              </p>
+              <p class="mt-1.5 text-xs text-slate-400">
+                空间信息收集完成后，最终行程将在此实时逐字流式呈现
+              </p>
+            </div>
+
+            <!-- Markdown 实时逐字流式渲染正文容器 -->
+            <article id="planContent" class="hidden markdown-body"></article>
+          </div>
+        </section>
+      </div>
     </div>
   </main>
 
@@ -527,11 +558,19 @@
     const amapDirectLink = document.getElementById('amapDirectLink');
     const copyUriBtn = document.getElementById('copyUriBtn');
 
+    const webMapCard = document.getElementById('webMapCard');
+    const webMapTitle = document.getElementById('webMapTitle');
+    const webMapLegend = document.getElementById('webMapLegend');
+    const fitMapViewBtn = document.getElementById('fitMapViewBtn');
+    const amapContainer = document.getElementById('amapContainer');
+
     const planEmpty = document.getElementById('planEmpty');
     const planLoading = document.getElementById('planLoading');
     const planLoadingHint = document.getElementById('planLoadingHint');
     const planContent = document.getElementById('planContent');
     const planStatusTag = document.getElementById('planStatusTag');
+
+    const ROUTE_COLORS = ['#2563eb', '#0d9488', '#7c3aed', '#ea580c'];
 
     let isPlanning = false;
     let timerInterval = null;
@@ -541,6 +580,10 @@
     let currentAmapUri = '';
     let streamingMarkdown = '';
     let renderFramePending = false;
+    let amapInstance = null;
+    let amapLoadPromise = null;
+    let currentMapOverlays = [];
+    let mapRenderGeneration = 0;
     const cardMap = new Map();
 
     if (window.marked) {
@@ -676,6 +719,8 @@
 
       qrCard.classList.add('hidden');
       qrCanvasWrap.innerHTML = '';
+
+      clearWebTripMap();
 
       planEmpty.classList.add('hidden');
       planContent.classList.add('hidden');
@@ -984,6 +1029,430 @@
       }
     }
 
+    // ================= 高德 JS API 2.0 网页交互地图模块 =================
+    function clearWebTripMap() {
+      mapRenderGeneration += 1;
+      currentMapOverlays = [];
+      webMapCard.classList.add('hidden');
+      webMapLegend.textContent = '';
+      if (amapInstance) {
+        try {
+          amapInstance.destroy();
+        } catch (_) {}
+        amapInstance = null;
+      }
+      amapContainer.textContent = '';
+    }
+
+    async function ensureAmapJsApiReady() {
+      let cfg = null;
+      try {
+        const resp = await fetch('/api/map-config', { cache: 'no-store' });
+        if (!resp.ok) return false;
+        cfg = await resp.json();
+      } catch (_) {
+        return false;
+      }
+
+      const jsKey = String((cfg && (cfg.AMAP_JS_KEY || cfg.amapJsKey)) || '').trim();
+      // 未配置 AMAP_JS_KEY 时不加载地图脚本、不显示地图卡片，其余功能照常
+      if (!jsKey) {
+        return false;
+      }
+
+      if (window.AMap && typeof window.AMap.Map === 'function') {
+        return true;
+      }
+      if (amapLoadPromise) {
+        return amapLoadPromise;
+      }
+
+      // 在加载高德 JS API 2.0 脚本之前设置官方安全代理地址（前端不出现安全密钥）
+      const serviceHost = String(
+        (cfg && cfg.serviceHost) || `${window.location.origin}/_AMapService`
+      ).trim();
+      window._AMapSecurityConfig = {
+        serviceHost: serviceHost
+      };
+
+      amapLoadPromise = new Promise((resolve) => {
+        const script = document.createElement('script');
+        const timer = setTimeout(() => {
+          amapLoadPromise = null;
+          resolve(false);
+        }, 12000);
+
+        script.src = `https://webapi.amap.com/maps?v=2.0&key=${encodeURIComponent(
+          jsKey
+        )}&plugin=AMap.Walking,AMap.Driving,AMap.Transfer`;
+        script.async = true;
+        script.onload = () => {
+          clearTimeout(timer);
+          if (window.AMap && typeof window.AMap.Map === 'function') {
+            resolve(true);
+          } else {
+            amapLoadPromise = null;
+            resolve(false);
+          }
+        };
+        script.onerror = () => {
+          clearTimeout(timer);
+          amapLoadPromise = null;
+          resolve(false);
+        };
+        document.head.appendChild(script);
+      });
+
+      return amapLoadPromise;
+    }
+
+    function calcHaversineMeters(p1, p2) {
+      const toRad = (deg) => (deg * Math.PI) / 180;
+      const R = 6371000;
+      const dLat = toRad(p2.lat - p1.lat);
+      const dLng = toRad(p2.lng - p1.lng);
+      const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(toRad(p1.lat)) *
+          Math.cos(toRad(p2.lat)) *
+          Math.sin(dLng / 2) *
+          Math.sin(dLng / 2);
+      return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    function inferCityForRoute(mapData) {
+      if (mapData && typeof mapData.city === 'string' && mapData.city.trim()) {
+        return mapData.city.trim();
+      }
+      const title = String((mapData && mapData.title) || '');
+      const commonCities = ['北京', '上海', '广州', '深圳', '杭州', '成都', '南京', '武汉', '西安', '重庆', '苏州', '天津'];
+      for (const c of commonCities) {
+        if (title.includes(c)) return c;
+      }
+      return '北京';
+    }
+
+    function extractDrivingOrWalkingPath(result) {
+      const routes = result && result.routes;
+      if (!Array.isArray(routes) || routes.length === 0) return null;
+      const steps = routes[0] && routes[0].steps;
+      if (!Array.isArray(steps) || steps.length === 0) return null;
+      const path = [];
+      for (const step of steps) {
+        if (step && Array.isArray(step.path)) {
+          for (const pt of step.path) {
+            path.push(pt);
+          }
+        }
+      }
+      return path.length >= 2 ? path : null;
+    }
+
+    function extractTransferPath(result) {
+      const plans = result && result.plans;
+      if (!Array.isArray(plans) || plans.length === 0) return null;
+      const plan = plans[0];
+      if (plan && Array.isArray(plan.path) && plan.path.length >= 2) {
+        return plan.path;
+      }
+      const segments = plan && plan.segments;
+      if (!Array.isArray(segments)) return null;
+      const path = [];
+      for (const seg of segments) {
+        if (!seg) continue;
+        if (Array.isArray(seg.path)) {
+          path.push(...seg.path);
+        } else {
+          if (seg.walking && Array.isArray(seg.walking.path)) {
+            path.push(...seg.walking.path);
+          }
+          if (seg.transit && Array.isArray(seg.transit.path)) {
+            path.push(...seg.transit.path);
+          }
+          if (seg.railway && Array.isArray(seg.railway.path)) {
+            path.push(...seg.railway.path);
+          }
+        }
+      }
+      return path.length >= 2 ? path : null;
+    }
+
+    function runSinglePluginSearch(pluginMode, fromPt, toPt, cityName) {
+      return new Promise((resolve) => {
+        if (!window.AMap) {
+          resolve(null);
+          return;
+        }
+        let settled = false;
+        const finish = (val) => {
+          if (!settled) {
+            settled = true;
+            resolve(val);
+          }
+        };
+        const timeoutId = setTimeout(() => finish(null), 6000);
+
+        try {
+          window.AMap.plugin([`AMap.${pluginMode}`], () => {
+            try {
+              const Ctor = window.AMap[pluginMode];
+              if (typeof Ctor !== 'function') {
+                clearTimeout(timeoutId);
+                finish(null);
+                return;
+              }
+              const opts = pluginMode === 'Transfer' ? { city: cityName } : {};
+              const planner = new Ctor(opts);
+              planner.search(
+                [fromPt.lng, fromPt.lat],
+                [toPt.lng, toPt.lat],
+                (status, result) => {
+                  clearTimeout(timeoutId);
+                  if (status !== 'complete' || !result) {
+                    finish(null);
+                    return;
+                  }
+                  const extracted =
+                    pluginMode === 'Transfer'
+                      ? extractTransferPath(result)
+                      : extractDrivingOrWalkingPath(result);
+                  finish(extracted);
+                }
+              );
+            } catch (_) {
+              clearTimeout(timeoutId);
+              finish(null);
+            }
+          });
+        } catch (_) {
+          clearTimeout(timeoutId);
+          finish(null);
+        }
+      });
+    }
+
+    async function planAdjacentSegmentPath(fromPt, toPt, cityName) {
+      const dist = calcHaversineMeters(fromPt, toPt);
+      if (dist <= 2000) {
+        return await runSinglePluginSearch('Walking', fromPt, toPt, cityName);
+      }
+      if (dist <= 15000) {
+        const transitPath = await runSinglePluginSearch('Transfer', fromPt, toPt, cityName);
+        if (transitPath && transitPath.length >= 2) {
+          return transitPath;
+        }
+        return await runSinglePluginSearch('Driving', fromPt, toPt, cityName);
+      }
+      return await runSinglePluginSearch('Driving', fromPt, toPt, cityName);
+    }
+
+    function createNumberedMarkerContent(orderNum, colorHex) {
+      const wrap = document.createElement('div');
+      wrap.className = 'amap-seq-marker';
+      wrap.style.cssText = [
+        'width:28px',
+        'height:28px',
+        'border-radius:9999px',
+        `background:${colorHex}`,
+        'border:2.5px solid #ffffff',
+        'box-shadow:0 3px 8px rgba(15,23,42,0.28)',
+        'color:#ffffff',
+        'font-weight:700',
+        'font-size:13px',
+        'line-height:23px',
+        'text-align:center',
+        'cursor:pointer',
+        'user-select:none'
+      ].join(';');
+      wrap.textContent = String(orderNum);
+      return wrap;
+    }
+
+    function createInfoWindowDom(pt, colorHex) {
+      const box = document.createElement('div');
+      box.style.cssText = 'padding:4px 6px;min-width:140px;max-width:240px;';
+
+      const badge = document.createElement('div');
+      badge.style.cssText = `font-size:11px;font-weight:600;color:${colorHex};margin-bottom:2px;`;
+      badge.textContent = `${pt.route_name || '行程路线'} · 第 ${pt.order} 站`;
+
+      const title = document.createElement('div');
+      title.style.cssText = 'font-size:13px;font-weight:700;color:#0f172a;word-break:break-word;';
+      title.textContent = pt.name || `站点 ${pt.order}`;
+
+      box.appendChild(badge);
+      box.appendChild(title);
+      return box;
+    }
+
+    async function renderWebTripMap(mapData) {
+      if (!mapData || typeof mapData !== 'object') return;
+
+      let routes = Array.isArray(mapData.routes) ? mapData.routes : [];
+      if (routes.length === 0 && Array.isArray(mapData.points) && mapData.points.length > 0) {
+        routes = [{ route_index: 0, route_name: mapData.title || '行程路线', points: mapData.points }];
+      }
+      routes = routes.filter((r) => r && Array.isArray(r.points) && r.points.length > 0);
+      if (routes.length === 0) return;
+
+      const myGen = ++mapRenderGeneration;
+      const ready = await ensureAmapJsApiReady();
+      if (!ready || myGen !== mapRenderGeneration) {
+        return;
+      }
+
+      try {
+        if (amapInstance) {
+          try {
+            amapInstance.destroy();
+          } catch (_) {}
+          amapInstance = null;
+        }
+        amapContainer.textContent = '';
+        currentMapOverlays = [];
+
+        webMapTitle.textContent = mapData.title
+          ? `行程路线地图 · ${mapData.title}`
+          : '行程路线地图';
+
+        // 渲染顶部路线颜色图例
+        webMapLegend.textContent = '';
+        routes.forEach((route, rIdx) => {
+          const color = ROUTE_COLORS[rIdx % ROUTE_COLORS.length];
+          const item = document.createElement('span');
+          item.className =
+            'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-700 font-medium';
+          const dot = document.createElement('span');
+          dot.style.cssText = `width:8px;height:8px;border-radius:9999px;background:${color};display:inline-block;`;
+          const label = document.createElement('span');
+          label.textContent = route.route_name || `路线 ${rIdx + 1}`;
+          item.appendChild(dot);
+          item.appendChild(label);
+          webMapLegend.appendChild(item);
+        });
+
+        // 必须先解除 hidden 再初始化 AMap.Map，确保地图容器拥有真实宽高
+        webMapCard.classList.remove('hidden');
+
+        amapInstance = new window.AMap.Map('amapContainer', {
+          viewMode: '2D',
+          zoom: 12,
+          resizeEnable: true
+        });
+
+        const infoWindow = new window.AMap.InfoWindow({
+          offset: new window.AMap.Pixel(0, -18)
+        });
+
+        const coordSeenMap = new Map();
+        const cityName = inferCityForRoute(mapData);
+
+        // 1. 绘制每条路线的带序号标记点，支持点击弹出点位名称
+        routes.forEach((route, rIdx) => {
+          const color = ROUTE_COLORS[rIdx % ROUTE_COLORS.length];
+          route.points.forEach((pt, pIdx) => {
+            const orderNum = pt.order || pIdx + 1;
+            const coordKey = `${Number(pt.lng).toFixed(4)},${Number(pt.lat).toFixed(4)}`;
+            const dupCount = coordSeenMap.get(coordKey) || 0;
+            coordSeenMap.set(coordKey, dupCount + 1);
+
+            // 若不同路线起点坐标完全重合，微调标记显示位置避免完全遮挡
+            const displayLng = Number(pt.lng) + dupCount * 0.00022;
+            const displayLat = Number(pt.lat) - dupCount * 0.00012;
+
+            const marker = new window.AMap.Marker({
+              position: [displayLng, displayLat],
+              content: createNumberedMarkerContent(orderNum, color),
+              offset: new window.AMap.Pixel(-14, -14),
+              title: pt.name || `第 ${orderNum} 站`,
+              zIndex: 120 + (routes.length - rIdx) * 10 + pIdx
+            });
+
+            marker.on('click', () => {
+              if (!amapInstance) return;
+              infoWindow.setContent(
+                createInfoWindowDom(
+                  { ...pt, order: orderNum, route_name: route.route_name },
+                  color
+                )
+              );
+              infoWindow.open(amapInstance, [displayLng, displayLat]);
+            });
+
+            amapInstance.add(marker);
+            currentMapOverlays.push(marker);
+          });
+        });
+
+        if (currentMapOverlays.length > 0) {
+          amapInstance.setFitView(currentMapOverlays, false, [44, 44, 44, 44]);
+        }
+
+        // 2. 按顺序连接每条路线相邻点：优先使用路线规划插件画真实道路轨迹，失败时优雅退回虚线直连
+        const segmentTasks = [];
+        routes.forEach((route, rIdx) => {
+          const color = ROUTE_COLORS[rIdx % ROUTE_COLORS.length];
+          const pts = route.points;
+          for (let i = 0; i < pts.length - 1; i++) {
+            const fromPt = pts[i];
+            const toPt = pts[i + 1];
+            segmentTasks.push(
+              (async () => {
+                let realPath = null;
+                try {
+                  realPath = await planAdjacentSegmentPath(fromPt, toPt, cityName);
+                } catch (_) {
+                  realPath = null;
+                }
+                if (myGen !== mapRenderGeneration || !amapInstance) return;
+
+                let polyline;
+                if (realPath && realPath.length >= 2) {
+                  polyline = new window.AMap.Polyline({
+                    path: realPath,
+                    strokeColor: color,
+                    strokeWeight: 5,
+                    strokeOpacity: 0.88,
+                    isOutline: true,
+                    outlineColor: '#ffffff',
+                    borderWeight: 1.5,
+                    showDir: true,
+                    lineJoin: 'round',
+                    lineCap: 'round',
+                    zIndex: 60 - rIdx
+                  });
+                } else {
+                  // 插件规划失败时退回虚线直连，绝不报错白屏
+                  polyline = new window.AMap.Polyline({
+                    path: [
+                      [fromPt.lng, fromPt.lat],
+                      [toPt.lng, toPt.lat]
+                    ],
+                    strokeColor: color,
+                    strokeWeight: 4,
+                    strokeOpacity: 0.82,
+                    strokeStyle: 'dashed',
+                    strokeDasharray: [10, 6],
+                    lineJoin: 'round',
+                    zIndex: 50 - rIdx
+                  });
+                }
+                amapInstance.add(polyline);
+                currentMapOverlays.push(polyline);
+              })()
+            );
+          }
+        });
+
+        await Promise.allSettled(segmentTasks);
+        if (myGen === mapRenderGeneration && amapInstance && currentMapOverlays.length > 0) {
+          amapInstance.setFitView(currentMapOverlays, false, [44, 44, 44, 44]);
+        }
+      } catch (mapErr) {
+        console.warn('高德网页地图渲染降级:', mapErr);
+      }
+    }
+
     function markRunningCardsInterrupted() {
       timelineList.querySelectorAll('li[data-status="running"]').forEach((li) => {
         li.dataset.status = 'interrupted';
@@ -1015,6 +1484,10 @@
 
         case 'tool_end':
           handleToolEnd(evt);
+          break;
+
+        case 'map_data':
+          renderWebTripMap(evt);
           break;
 
         case 'answer_delta':
@@ -1171,6 +1644,14 @@
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         startPlanning();
+      }
+    });
+
+    fitMapViewBtn.addEventListener('click', () => {
+      if (amapInstance && currentMapOverlays.length > 0) {
+        try {
+          amapInstance.setFitView(currentMapOverlays, false, [44, 44, 44, 44]);
+        } catch (_) {}
       }
     });
 

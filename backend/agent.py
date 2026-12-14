@@ -15,22 +15,25 @@ import copy
 import inspect
 import json
 import logging
+import math
 import os
+from pathlib import Path
 import re
 import time
+import traceback
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Callable
+
+from dotenv import dotenv_values, load_dotenv
+from openai import AsyncOpenAI
 
 try:
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment,misc]
     ZoneInfoNotFoundError = Exception  # type: ignore[assignment,misc]
-
-from dotenv import load_dotenv
-from openai import AsyncOpenAI
 
 from backend.amap_mcp_client import AmapMCPClient
 
@@ -51,6 +54,88 @@ LLM_PLACEHOLDER_KEYS = {
     "your_openai_api_key_here",
     "sk-xxx",
 }
+
+JS_MAP_PLACEHOLDER_KEYS = {
+    "",
+    "your_amap_js_key_here",
+    "your_amap_js_api_key_here",
+    "your_api_key_here",
+}
+
+PROJECT_ROOT_DIR = Path(__file__).resolve().parent.parent
+DOTENV_PATH = PROJECT_ROOT_DIR / ".env"
+
+
+def is_amap_js_key_configured() -> bool:
+    """检查当前 `.env` 是否配置了有效的 `AMAP_JS_KEY`（未配置或被注释时返回 False）。"""
+    try:
+        if DOTENV_PATH.is_file():
+            vals = dotenv_values(DOTENV_PATH)
+            val = (vals.get("AMAP_JS_KEY") or "").strip()
+        else:
+            val = os.getenv("AMAP_JS_KEY", "").strip()
+        return val not in JS_MAP_PLACEHOLDER_KEYS
+    except Exception:
+        return False
+
+
+def unpack_exception_causes(exc: BaseException) -> list[BaseException]:
+    """递归拆出 ExceptionGroup / BaseExceptionGroup 中的所有真实叶子子异常。"""
+    sub_excs = getattr(exc, "exceptions", None)
+    if sub_excs and isinstance(sub_excs, (list, tuple)):
+        leaves: list[BaseException] = []
+        for sub in sub_excs:
+            leaves.extend(unpack_exception_causes(sub))
+        return leaves
+    return [exc]
+
+
+def format_unpacked_exception_summary(exc: BaseException) -> str:
+    """将异常（含 ExceptionGroup 子异常）拼接为清晰的单行技术摘要，供后端日志排查。"""
+    leaves = unpack_exception_causes(exc)
+    parts = [f"{type(item).__name__}: {item}" for item in leaves]
+    return " | ".join(parts)
+
+
+def format_friendly_user_error(exc: BaseException) -> str:
+    """将底层异常转换为面向前端用户的简短友好中文提示（不暴露堆栈、ExceptionGroup 或任何 Key）。"""
+    leaves = unpack_exception_causes(exc)
+    for item in leaves:
+        name = type(item).__name__
+        msg = str(item)
+        low = f"{name} {msg}".lower()
+
+        if isinstance(item, ValueError) and any(
+            kw in msg for kw in ("未检测到有效", "出行需求", "不能为空")
+        ):
+            return msg.splitlines()[0].strip()
+        if "authenticationerror" in low or "invalid_api_key" in low or " 401" in low:
+            return "服务密钥认证失败，请检查服务端 .env 中的高德或大模型配置。"
+        if (
+            "ratelimit" in low
+            or " 429" in low
+            or "insufficient_quota" in low
+            or "insufficient balance" in low
+        ):
+            return "服务请求过于频繁或大模型账户余额不足，请稍后再试。"
+        if "model not exist" in low or "model_not_found" in low:
+            return "所配置的大模型名称不可用，请检查服务端 .env 中的 LLM_MODEL。"
+        if any(
+            kw in low
+            for kw in (
+                "connecterror",
+                "connecttimeout",
+                "readtimeout",
+                "timeout",
+                "apiconnectionerror",
+                "remoteprotocolerror",
+                "connection closed",
+                "network",
+            )
+        ):
+            return "连接高德地图或大模型服务时网络波动超时，请稍后点击「开始规划」重试。"
+
+    return "行程规划服务暂时遇到网络波动，请稍后点击「开始规划」重试。"
 
 # 单次工具返回给大模型的最大字符数，避免极端情况下撑爆上下文窗口
 MAX_TOOL_OUTPUT_CHARS = 12000
@@ -138,8 +223,8 @@ DEFAULT_SYSTEM_PROMPT = """你是一位高效的「周末与亲子出行空间�
 3. **🌧️ 雨天备选方案（时间轴行程）**：按时间段给出室内轻松替代路线，同样注明【交通方式 + 耗时】、【场馆亮点】、【费用估算】；
 4. **💰 预算汇总估算**：使用 **Markdown 表格**清晰列出交通、门票、餐饮及总计金额；
 5. **🗺️ 高德专属行程地图提示（严禁输出 amapuri:// 原始链接）**：
-   - 请务必调用 `maps_schema_personal_map` 工具（前端会自动提取结果在页面生成扫码二维码）；
-   - **在最终输出的 Markdown 正文中，绝对不要写出任何 `amapuri://` 开头的链接、超链接或代码块**！只需用一句中文提示“请使用页面左侧二维码，打开手机高德地图 App 扫码即可一键查看专属行程路线”即可。
+   - 请务必调用 `maps_schema_personal_map` 工具，且传入 `lineList` 的点位必须严格按照行程游览先后顺序排列，并直接使用前序高德工具查得的真实经纬度与 POI ID（严禁编造坐标）；
+   - **在最终输出的 Markdown 正文中，绝对不要写出任何 `amapuri://` 开头的链接、超链接或代码块**！只需用一句中文提示“可扫描页面左侧二维码，用手机高德地图 App 一键打开专属行程路线”即可。
 """
 
 
@@ -218,9 +303,11 @@ class TripAgent:
             client_kwargs["base_url"] = self.base_url
         self._llm_client = AsyncOpenAI(**client_kwargs)
 
-        # 初始化或复用高德 MCP 客户端
+        # 初始化或复用高德 MCP 客户端（使用独立后台协程持有长连接，隔离底层 anyio.TaskGroup 异常，防止单次请求抖动中断整个 Agent）
         self._mcp_client = mcp_client if mcp_client is not None else AmapMCPClient()
-        self._entered_mcp_client = False
+        self._mcp_holder_task: asyncio.Task[None] | None = None
+        self._mcp_stop_event: asyncio.Event | None = None
+        self._mcp_reconnect_lock = asyncio.Lock()
         self._in_context = False
 
         # 缓存从高德 MCP 动态获取并转换后的工具列表
@@ -232,31 +319,97 @@ class TripAgent:
         """返回已转换为 OpenAI Function Calling 格式的工具定义列表。"""
         return list(self._openai_tools)
 
+    async def _start_isolated_mcp_session(self) -> None:
+        """在独立后台 Task 中打开 MCP 会话，避免 `mcp` 底层 `anyio.TaskGroup` 将单个请求的网络抖动扩散取消主流程。"""
+        if not hasattr(self._mcp_client, "__aenter__"):
+            return
+        if getattr(self._mcp_client, "is_connected", False) and (
+            self._mcp_holder_task is None or not self._mcp_holder_task.done()
+        ):
+            return
+
+        await self._stop_isolated_mcp_session()
+
+        loop = asyncio.get_running_loop()
+        ready_fut: asyncio.Future[None] = loop.create_future()
+        stop_evt = asyncio.Event()
+
+        async def _holder() -> None:
+            try:
+                async with self._mcp_client:
+                    if not ready_fut.done():
+                        ready_fut.set_result(None)
+                    await stop_evt.wait()
+            except BaseException as exc:
+                if not ready_fut.done():
+                    ready_fut.set_exception(exc)
+                elif not isinstance(exc, asyncio.CancelledError):
+                    unpacked = self._sanitize_secrets(
+                        format_unpacked_exception_summary(exc)
+                    )
+                    logger.warning(
+                        "高德 MCP 后台传输连接关闭，子异常原因（已隔离，不影响主流程）：%s",
+                        unpacked,
+                    )
+
+        self._mcp_stop_event = stop_evt
+        self._mcp_holder_task = asyncio.create_task(_holder())
+        await ready_fut
+
+    async def _stop_isolated_mcp_session(self) -> None:
+        """安全通知并等待独立后台 MCP 会话协程退出。"""
+        stop_evt = self._mcp_stop_event
+        holder_task = self._mcp_holder_task
+        self._mcp_stop_event = None
+        self._mcp_holder_task = None
+
+        if stop_evt is not None:
+            stop_evt.set()
+        if holder_task is not None:
+            try:
+                await asyncio.wait_for(holder_task, timeout=3.0)
+            except asyncio.TimeoutError:
+                holder_task.cancel()
+                try:
+                    await holder_task
+                except BaseException:
+                    pass
+            except BaseException as close_exc:
+                if not isinstance(close_exc, asyncio.CancelledError):
+                    safe_close = self._sanitize_secrets(
+                        format_unpacked_exception_summary(close_exc)
+                    )
+                    logger.warning("关闭高德 MCP 会话时捕获底层异常（已忽略）：%s", safe_close)
+
     async def __aenter__(self) -> TripAgent:
-        """进入异步上下文：建立高德 MCP 长连接，并在启动时自动加载与转换全部工具。"""
-        can_enter = hasattr(self._mcp_client, "__aenter__") and not getattr(
-            self._mcp_client, "is_connected", False
-        )
-        if can_enter:
-            await self._mcp_client.__aenter__()
-            self._entered_mcp_client = True
-        self._in_context = True
-        try:
-            await self.initialize()
-        except Exception:
-            self._in_context = False
-            if self._entered_mcp_client:
-                self._entered_mcp_client = False
-                await self._mcp_client.__aexit__(None, None, None)
-            raise
-        return self
+        """进入异步上下文：建立隔离的高德 MCP 长连接，并在启动时自动加载与转换全部工具（支持瞬时网络握手抖动自动重试 1 次）。"""
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                await self._start_isolated_mcp_session()
+                self._in_context = True
+                await self.initialize()
+                return self
+            except Exception as exc:
+                last_exc = exc
+                self._in_context = False
+                await self._stop_isolated_mcp_session()
+                if attempt == 0:
+                    reason = self._sanitize_secrets(
+                        format_unpacked_exception_summary(exc)
+                    )
+                    logger.warning(
+                        "首次连接高德 MCP 握手波动（%s），0.4s 后自动重试...",
+                        reason,
+                    )
+                    await asyncio.sleep(0.4)
+        assert last_exc is not None
+        raise last_exc
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """退出异步上下文，安全关闭高德 MCP 连接。"""
+        """退出异步上下文，安全关闭高德 MCP 连接（任何关闭期残余异常均不会覆盖已完成的结果）。"""
         self._in_context = False
-        if self._entered_mcp_client:
-            self._entered_mcp_client = False
-            await self._mcp_client.__aexit__(exc_type, exc_val, exc_tb)
+        await self._stop_isolated_mcp_session()
 
     async def list_available_models(self) -> list[str]:
         """查询当前大模型接口支持的可用模型 ID 列表（用于模型名填错时辅助提示）。"""
@@ -306,12 +459,14 @@ class TripAgent:
         """脱敏辅助函数：确保异常信息、SSE 事件或日志中绝不泄露任何 API Key。"""
         if not text:
             return text
-        sanitized = text
+        cleaned = text
         amap_key = getattr(self._mcp_client, "_api_key", "")
-        for secret in (self._llm_api_key, amap_key):
-            if secret and len(secret) >= 6 and secret in sanitized:
-                sanitized = sanitized.replace(secret, "****")
-        return sanitized
+        js_key = os.getenv("AMAP_JS_KEY", "").strip()
+        js_sec = os.getenv("AMAP_JS_SECURITY_CODE", "").strip()
+        for secret in (self._llm_api_key, amap_key, js_key, js_sec):
+            if secret and len(secret) >= 6 and secret in cleaned:
+                cleaned = cleaned.replace(secret, "****")
+        return cleaned
 
     def _parse_arguments_preview(self, raw_arguments: str) -> dict[str, Any]:
         """安全解析工具参数用于 `tool_start` 事件展示（绝不抛出异常）。"""
@@ -332,6 +487,123 @@ class TripAgent:
             return None
         match = AMAP_URI_PATTERN.search(text)
         return match.group(0) if match else None
+
+    @staticmethod
+    def extract_map_data_from_personal_map_args(
+        arguments: dict[str, Any],
+        city_hint: str = "",
+    ) -> dict[str, Any] | None:
+        """从 `maps_schema_personal_map` 的调用参数中提取结构化点位与路线数据（不依赖大模型额外编坐标）。"""
+        if not isinstance(arguments, dict) or not arguments:
+            return None
+
+        org_name = str(
+            arguments.get("orgName") or arguments.get("title") or "专属行程路线"
+        ).strip()
+        raw_lines = arguments.get("lineList")
+        if not isinstance(raw_lines, list) or not raw_lines:
+            fallback_pts = arguments.get("pointInfoList") or arguments.get("points")
+            if isinstance(fallback_pts, list) and fallback_pts:
+                raw_lines = [{"title": org_name, "pointInfoList": fallback_pts}]
+            else:
+                return None
+
+        all_points: list[dict[str, Any]] = []
+        structured_routes: list[dict[str, Any]] = []
+
+        for line_item in raw_lines:
+            if not isinstance(line_item, dict):
+                continue
+            route_idx = len(structured_routes)
+            route_name = str(
+                line_item.get("title")
+                or line_item.get("name")
+                or line_item.get("lineName")
+                or f"路线 {route_idx + 1}"
+            ).strip()
+            raw_pts = (
+                line_item.get("pointInfoList")
+                or line_item.get("points")
+                or line_item.get("pointList")
+                or []
+            )
+            if not isinstance(raw_pts, list):
+                continue
+
+            route_points: list[dict[str, Any]] = []
+            for pt in raw_pts:
+                if not isinstance(pt, dict):
+                    continue
+                raw_lon = (
+                    pt.get("lon")
+                    if pt.get("lon") is not None
+                    else (
+                        pt.get("lng")
+                        if pt.get("lng") is not None
+                        else pt.get("longitude")
+                    )
+                )
+                raw_lat = (
+                    pt.get("lat")
+                    if pt.get("lat") is not None
+                    else pt.get("latitude")
+                )
+                if (raw_lon is None or raw_lat is None) and isinstance(
+                    pt.get("location"), str
+                ):
+                    loc_parts = [x.strip() for x in pt["location"].split(",")]
+                    if len(loc_parts) == 2:
+                        raw_lon, raw_lat = loc_parts[0], loc_parts[1]
+
+                try:
+                    lng_val = float(raw_lon)  # type: ignore[arg-type]
+                    lat_val = float(raw_lat)  # type: ignore[arg-type]
+                except (TypeError, ValueError):
+                    continue
+
+                if (
+                    math.isnan(lng_val)
+                    or math.isnan(lat_val)
+                    or not (-180.0 <= lng_val <= 180.0)
+                    or not (-90.0 <= lat_val <= 90.0)
+                    or (lng_val == 0.0 and lat_val == 0.0)
+                ):
+                    continue
+
+                seq_in_route = len(route_points) + 1
+                global_seq = len(all_points) + 1
+                pt_name = str(pt.get("name") or f"第 {seq_in_route} 站").strip()
+
+                pt_record = {
+                    "order": seq_in_route,
+                    "global_order": global_seq,
+                    "name": pt_name,
+                    "lng": round(lng_val, 6),
+                    "lat": round(lat_val, 6),
+                    "route_index": route_idx,
+                    "route_name": route_name,
+                }
+                route_points.append(pt_record)
+                all_points.append(pt_record)
+
+            if route_points:
+                structured_routes.append(
+                    {
+                        "route_index": route_idx,
+                        "route_name": route_name,
+                        "points": route_points,
+                    }
+                )
+
+        if not all_points:
+            return None
+
+        return {
+            "title": org_name,
+            "city": city_hint,
+            "points": all_points,
+            "routes": structured_routes,
+        }
 
     @staticmethod
     def _strip_amap_uris(text: str) -> str:
@@ -687,20 +959,58 @@ class TripAgent:
 
     @asynccontextmanager
     async def _ensure_ready_session(self) -> AsyncIterator[None]:
-        """确保在单次规划过程中复用高德 MCP 会话，且已完成工具列表自动转换。"""
-        already_connected = self._in_context or getattr(
-            self._mcp_client, "is_connected", False
-        )
-        if already_connected or not hasattr(self._mcp_client, "__aenter__"):
+        """确保在单次规划过程中复用隔离的高德 MCP 会话，且已完成工具列表自动转换。"""
+        if self._in_context or not hasattr(self._mcp_client, "__aenter__"):
+            if hasattr(self._mcp_client, "__aenter__") and not getattr(
+                self._mcp_client, "is_connected", False
+            ):
+                await self._start_isolated_mcp_session()
             if not self._openai_tools:
                 await self.initialize()
             yield
             return
 
-        async with self._mcp_client:
+        await self._start_isolated_mcp_session()
+        try:
             if not self._openai_tools:
                 await self.initialize()
             yield
+        finally:
+            await self._stop_isolated_mcp_session()
+
+    async def _call_mcp_tool_with_recovery(
+        self,
+        tool_name: str,
+        parsed_args: dict[str, Any],
+    ) -> dict[str, Any]:
+        """调用高德 MCP 工具；若因前序请求网络波动导致长连接已断开，自动重连一次后重试。"""
+        if hasattr(self._mcp_client, "__aenter__") and not getattr(
+            self._mcp_client, "is_connected", False
+        ):
+            async with self._mcp_reconnect_lock:
+                if not getattr(self._mcp_client, "is_connected", False):
+                    await self._start_isolated_mcp_session()
+
+        try:
+            return await self._mcp_client.call_tool(tool_name, parsed_args)
+        except Exception as first_exc:
+            # 若底层连接刚刚被断开，安全重建会话并自动重试 1 次
+            if hasattr(self._mcp_client, "__aenter__") and not getattr(
+                self._mcp_client, "is_connected", False
+            ):
+                first_reason = self._sanitize_secrets(
+                    format_unpacked_exception_summary(first_exc)
+                )
+                logger.warning(
+                    "工具 `%s` 调用时检测到 MCP 连接已断开（%s），正在自动重连重试...",
+                    tool_name,
+                    first_reason,
+                )
+                async with self._mcp_reconnect_lock:
+                    if not getattr(self._mcp_client, "is_connected", False):
+                        await self._start_isolated_mcp_session()
+                return await self._mcp_client.call_tool(tool_name, parsed_args)
+            raise
 
     async def _execute_single_tool(
         self,
@@ -741,7 +1051,7 @@ class TripAgent:
 
         # 2. 调用高德官方 MCP 工具（捕获网络波动、超时或参数错误，绝不影响同轮其他并行工具）
         try:
-            mcp_result = await self._mcp_client.call_tool(tool_name, parsed_args)
+            mcp_result = await self._call_mcp_tool_with_recovery(tool_name, parsed_args)
             duration_sec = time.perf_counter() - start_perf
             is_error = bool(mcp_result.get("is_error", False))
 
@@ -776,7 +1086,10 @@ class TripAgent:
 
         except Exception as call_exc:
             duration_sec = time.perf_counter() - start_perf
-            safe_err = self._sanitize_secrets(f"{type(call_exc).__name__}: {call_exc}")
+            safe_err = self._sanitize_secrets(
+                format_unpacked_exception_summary(call_exc)
+            )
+            logger.warning("工具 `%s` 调用失败（已回传模型自纠错）：%s", tool_name, safe_err)
             err_feedback = (
                 f"调用高德 MCP 工具 `{tool_name}` 时发生异常：{safe_err}。"
                 "请检查参数是否符合工具要求，或尝试换用其他工具继续完成规划。"
@@ -826,6 +1139,8 @@ class TripAgent:
         trace: list[dict[str, Any]] = []
         step_counter = 0
         latest_tool_amap_uri: str | None = None
+        latest_map_data: dict[str, Any] | None = None
+        detected_city: str = ""
 
         try:
             async with self._ensure_ready_session():
@@ -907,21 +1222,25 @@ class TripAgent:
                     messages.append(assistant_history_item)
 
                     # 预先按原顺序分配 step 编号，并用 asyncio.gather 并行执行本轮所有工具调用
-                    # 使用信号量控制瞬时并发不超过 3（匹配高德个人开发者 Key 的 3 QPS 配额，避免触发限流导致 30s 超时重试）
+                    # 使用信号量控制瞬时并发不超过 2（匹配高德个人开发者 Key 的 QPS 配额，避免触发限流或连接重置）
                     base_step = step_counter
                     step_counter += len(tool_calls)
                     tool_batch_start = time.perf_counter()
-                    amap_qps_sem = asyncio.Semaphore(3)
+                    amap_qps_sem = asyncio.Semaphore(2)
 
                     async def _run_parallel_tool(
                         batch_offset: int,
                         assigned_step: int,
                         tc_obj: _StreamedToolCall,
                     ) -> tuple[str, dict[str, Any]]:
-                        nonlocal latest_tool_amap_uri
+                        nonlocal latest_tool_amap_uri, latest_map_data, detected_city
                         t_name = tc_obj.name
                         raw_args = tc_obj.arguments or "{}"
                         preview_args = self._parse_arguments_preview(raw_args)
+
+                        arg_city = preview_args.get("city")
+                        if isinstance(arg_city, str) and arg_city.strip() and not detected_city:
+                            detected_city = arg_city.strip()
 
                         await self._emit_event(
                             on_event,
@@ -970,6 +1289,38 @@ class TripAgent:
                                 "is_error": t_item["is_error"],
                             },
                         )
+
+                        # 网页地图数据生成：缺少 AMAP_JS_KEY 时安全跳过；任何地图异常均用 try/except 隔离并记警告日志
+                        if t_name == "maps_schema_personal_map" and not t_item["is_error"]:
+                            try:
+                                if not is_amap_js_key_configured():
+                                    logger.info(
+                                        "检测到未配置 AMAP_JS_KEY，已安全跳过 map_data 事件推送（规划与二维码照常进行）。"
+                                    )
+                                else:
+                                    structured_map = (
+                                        self.extract_map_data_from_personal_map_args(
+                                            t_item["arguments"],
+                                            city_hint=detected_city,
+                                        )
+                                    )
+                                    if structured_map is not None:
+                                        latest_map_data = structured_map
+                                        await self._emit_event(
+                                            on_event,
+                                            {
+                                                "type": "map_data",
+                                                **structured_map,
+                                            },
+                                        )
+                            except Exception as map_exc:
+                                safe_map_err = self._sanitize_secrets(
+                                    format_unpacked_exception_summary(map_exc)
+                                )
+                                logger.warning(
+                                    "生成或推送 map_data 时发生异常，已安全跳过（不影响 Agent 主流程）：%s",
+                                    safe_map_err,
+                                )
                         return feedback, t_item
 
                     parallel_results = await asyncio.gather(
@@ -1061,13 +1412,23 @@ class TripAgent:
                 )
 
         except Exception as exc:
-            safe_err_msg = self._sanitize_secrets(f"{type(exc).__name__}: {exc}")
-            logger.error("[TripAgent 规划异常] %s", safe_err_msg)
+            unpacked_detail = self._sanitize_secrets(
+                format_unpacked_exception_summary(exc)
+            )
+            full_tb = self._sanitize_secrets(
+                "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            )
+            logger.error(
+                "[TripAgent 规划异常] 拆解后的真实子异常：%s\n完整堆栈：\n%s",
+                unpacked_detail,
+                full_tb,
+            )
+            friendly_msg = self._sanitize_secrets(format_friendly_user_error(exc))
             await self._emit_event(
                 on_event,
                 {
                     "type": "error",
-                    "message": f"行程规划过程中发生错误：{safe_err_msg}",
+                    "message": friendly_msg,
                 },
             )
             raise

@@ -66,8 +66,12 @@ Copy-Item .env.example .env
 编辑项目根目录下的 `.env` 文件：
 
 ```env
-# 高德开放平台 Web 服务 API Key
+# 高德开放平台 Web 服务 API Key（必填，用于高德官方 MCP Server）
 AMAP_API_KEY=你的高德Web服务Key
+
+# 高德开放平台 Web 端（JS API 2.0）Key 与安全密钥（选填，用于网页右栏内嵌交互地图，安全密钥由后端 /_AMapService 代理转发）
+AMAP_JS_KEY=你的高德Web端JS_API_Key
+AMAP_JS_SECURITY_CODE=你的高德Web端JS安全密钥
 
 # 大模型配置（OpenAI 兼容接口，如 DeepSeek / 通义千问 / OpenAI 等）
 LLM_API_KEY=你的大模型API_Key
