@@ -16,11 +16,19 @@
     }
   </script>
 
-  <!-- qrcode.js CDN（支持超长 amapuri:// 协议链接，主备双源） -->
-  <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.4/build/qrcode.min.js"></script>
+  <!-- DOMPurify HTML 安全清洗库 CDN（主源 jsDelivr + 异站备用源 unpkg） -->
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js"></script>
+  <script>
+    if (!window.DOMPurify) {
+      document.write('<script src="https://unpkg.com/dompurify@3.1.7/dist/purify.min.js"><\/script>');
+    }
+  </script>
+
+  <!-- qrcode.js CDN（主源 jsDelivr + 异站备用源 unpkg） -->
+  <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
   <script>
     if (!window.QRCode) {
-      document.write('<script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"><\/script>');
+      document.write('<script src="https://unpkg.com/qrcodejs@1.0.0/qrcode.min.js"><\/script>');
     }
   </script>
 
@@ -709,15 +717,36 @@
         .replace(/amapuri:\/\/[^\s"'`<>)\]]+/gi, '');
     }
 
+    // 安全渲染 Markdown：必须经 DOMPurify 清洗后才可写入 innerHTML；清洗库缺失时严格退回纯文本显示
+    function renderSafeMarkdown(container, mdText) {
+      const canSanitize =
+        window.DOMPurify &&
+        typeof window.DOMPurify.sanitize === 'function' &&
+        window.marked &&
+        typeof window.marked.parse === 'function';
+
+      if (canSanitize) {
+        const rawHtml = window.marked.parse(mdText);
+        const cleanHtml = window.DOMPurify.sanitize(rawHtml, {
+          USE_PROFILES: { html: true }
+        });
+        container.innerHTML = cleanHtml;
+        enhanceRenderedHtml(container);
+      } else {
+        container.textContent = '';
+        const plainDiv = document.createElement('div');
+        plainDiv.className = 'whitespace-pre-wrap text-sm text-slate-800 leading-relaxed';
+        plainDiv.textContent = mdText;
+        container.appendChild(plainDiv);
+      }
+    }
+
     // 使用 requestAnimationFrame 节流实时渲染流式 Markdown
     function scheduleStreamRender(isFinal = false) {
       if (isFinal) {
         renderFramePending = false;
         const rawMd = stripAmapUriForDisplay(streamingMarkdown).trim() || '（未生成行程内容）';
-        planContent.innerHTML = window.marked
-          ? marked.parse(rawMd)
-          : `<pre class="whitespace-pre-wrap">${escapeHtml(rawMd)}</pre>`;
-        enhanceRenderedHtml(planContent);
+        renderSafeMarkdown(planContent, rawMd);
         planContent.classList.remove('streaming-cursor');
         planEmpty.classList.add('hidden');
         planLoading.classList.add('hidden');
@@ -731,10 +760,7 @@
         renderFramePending = false;
         const cleanMd = stripAmapUriForDisplay(streamingMarkdown);
         if (!cleanMd) return;
-        planContent.innerHTML = window.marked
-          ? marked.parse(cleanMd)
-          : `<pre class="whitespace-pre-wrap">${escapeHtml(cleanMd)}</pre>`;
-        enhanceRenderedHtml(planContent);
+        renderSafeMarkdown(planContent, cleanMd);
         planContent.classList.add('streaming-cursor');
         planEmpty.classList.add('hidden');
         planLoading.classList.add('hidden');

@@ -2,18 +2,17 @@
 
 基于 **高德开放平台官方 MCP Server（Streamable HTTP）** 与 **OpenAI 兼容 Tool Calling 大模型** 构建的周末亲子 / 休闲出行空间智能 Agent 项目。
 
-当前已完成全部核心模块：
+当前项目进度：
 - **Step 1**：项目骨架搭建与高德官方 MCP Server 连通性验证
 - **Step 2**：大模型 Tool Calling 编排引擎（`TripAgent` ReAct 循环 + 调用链路 Trace 记录）
-- **Step 3**：同轮多工具并行加速 + FastAPI SSE 流式后端 + 单文件双栏实时交互网页（含高德专属地图扫码二维码）
+- **Step 3**：同轮多工具并行加速 + FastAPI SSE 流式后端 + 单文件实时交互网页（含高德专属地图扫码二维码）
+- **体验与安全优化**：已完成**关闭思考模式提速**（`LLM_THINKING=disabled`）、**最终答案逐字流式输出**、**左右两栏响应式布局**（`≥768px` 左 1/3 + 右 2/3，手机端单栏）、**权威北京时间与即将到来周末日期注入**、**正文过滤 `amapuri://` 原始长链接**，以及 **DOMPurify 前端安全清洗**与**接口输入长度 / IP 频率限制加固**。
 
-## 页面效果预览（截图占位）
+## 页面效果实测预览
 
-> 后续可将实测截图放入 `docs/screenshots/` 目录并替换下方占位路径：
-
-| 实时调用链路与双栏首页 | 完整行程方案与高德专属地图二维码 |
+| 左右两栏布局、日期注入与实时调用链路 | 行程时间轴表格、耗时统计与高德专属地图二维码 |
 | :---: | :---: |
-| `![首页与调用链路占位](docs/screenshots/agent-trace.png)` | `![行程方案与二维码占位](docs/screenshots/trip-plan-qrcode.png)` |
+| ![左右两栏首页与实时调用链路](docs/screenshots/agent-trace.png) | ![行程方案与高德专属地图二维码](docs/screenshots/trip-plan-qrcode.png) |
 
 ## 目录结构
 
@@ -22,10 +21,12 @@ weekend-trip-agent/
 ├── backend/
 │   ├── __init__.py
 │   ├── amap_mcp_client.py   # 高德官方 Streamable HTTP MCP 客户端封装
-│   ├── agent.py             # 大模型 Tool Calling 编排引擎（ReAct + asyncio.gather 并行调用 + 流式事件）
-│   └── main.py              # FastAPI 服务（托管前端首页 + SSE 实时流式规划接口 + 健康检查）
+│   ├── agent.py             # 大模型 Tool Calling 编排引擎（ReAct + 并行调用 + 思考开关 + 日期注入 + 流式输出）
+│   └── main.py              # FastAPI 服务（首页托管 + SSE 流式规划接口 + 500字限制与IP限流 + 健康检查）
 ├── frontend/
-│   └── index.html           # 单文件响应式前端（Tailwind CDN + marked.js + qrcode.js，免 npm 构建）
+│   └── index.html           # 单文件响应式前端（Tailwind + marked.js + DOMPurify + qrcode.js，免 npm 构建）
+├── docs/
+│   └── screenshots/         # 网页端实测效果截图
 ├── scripts/
 │   ├── test_amap_mcp.py     # 第 1 步：高德 MCP 连通性、天气查询与亲子 POI 搜索测试脚本
 │   └── test_agent.py        # 第 2 步：终端一句话需求端到端出行规划测试脚本

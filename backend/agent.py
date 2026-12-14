@@ -82,10 +82,16 @@ def build_beijing_date_prompt_block(now: datetime | None = None) -> str:
     today = now.date()
     today_wd = WEEKDAY_CN[today.weekday()]
 
-    # 计算当前自然周（周一为第 0 天，周六为第 5 天，周日为第 6 天）
-    monday = today - timedelta(days=today.weekday())
-    this_sat = monday + timedelta(days=5)
-    this_sun = monday + timedelta(days=6)
+    # 按“即将到来的周末”计算，绝不给出已经过去的日期：
+    # - 周一至周六（weekday 0~5）：保持当前自然周的周六、周日不变
+    # - 周日（weekday 6）：昨天（周六）已成为过去，本周六/本周日指向即将到来的下周六/下周日
+    if today.weekday() == 6:
+        this_sat = today + timedelta(days=6)
+        this_sun = today + timedelta(days=7)
+    else:
+        monday = today - timedelta(days=today.weekday())
+        this_sat = monday + timedelta(days=5)
+        this_sun = monday + timedelta(days=6)
     next_sat = this_sat + timedelta(days=7)
     next_sun = this_sun + timedelta(days=7)
 
