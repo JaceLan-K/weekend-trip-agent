@@ -499,6 +499,96 @@
             <!-- Markdown 实时逐字流式渲染正文容器 -->
             <article id="planContent" class="hidden markdown-body"></article>
           </div>
+
+          <!-- 多轮修改操作区（位于行程区域下方，生成行程后自动出现） -->
+          <div
+            id="revisionPanel"
+            class="hidden border-t border-slate-200/90 bg-gradient-to-b from-slate-50/90 to-blue-50/30 px-5 sm:px-7 py-4 sm:py-5 space-y-3"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label for="revisionInput" class="inline-flex items-center gap-1.5 text-sm font-bold text-slate-800">
+                <svg class="w-4 h-4 text-blue-600 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
+                </svg>
+                <span>继续修改</span>
+              </label>
+              <span
+                id="revisionBadge"
+                class="text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-blue-50 text-blue-700 border border-blue-200/80"
+              >
+                以上一版行程为底稿 · 只改点名部分
+              </span>
+            </div>
+
+            <textarea
+              id="revisionInput"
+              rows="2"
+              maxlength="500"
+              placeholder="例如：下午换个室内的 / 预算再低点 / 节奏再轻松一点（支持连续多轮修改）"
+              class="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-800 placeholder-slate-400 focus:border-blue-500 focus:ring-4 focus:ring-blue-500/10 outline-none transition resize-y disabled:bg-slate-100 disabled:cursor-not-allowed"
+            ></textarea>
+
+            <!-- 快捷修改提示词 -->
+            <div class="flex flex-wrap items-center gap-1.5 text-xs">
+              <span class="text-slate-400">快捷意见：</span>
+              <button
+                type="button"
+                data-revise="下午换个室内的"
+                class="revision-chip px-2.5 py-1 rounded-lg bg-white hover:bg-blue-50 text-slate-600 hover:text-blue-700 border border-slate-200 transition disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                🏛️ 下午换个室内的
+              </button>
+              <button
+                type="button"
+                data-revise="预算再低点"
+                class="revision-chip px-2.5 py-1 rounded-lg bg-white hover:bg-blue-50 text-slate-600 hover:text-blue-700 border border-slate-200 transition disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                💰 预算再低点
+              </button>
+              <button
+                type="button"
+                data-revise="整体节奏再轻松一点，少走路"
+                class="revision-chip px-2.5 py-1 rounded-lg bg-white hover:bg-blue-50 text-slate-600 hover:text-blue-700 border border-slate-200 transition disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                🌿 节奏再轻松一点
+              </button>
+            </div>
+
+            <!-- 修改区就近错误提示 -->
+            <div
+              id="revisionErrorBanner"
+              class="hidden rounded-xl bg-red-50 border border-red-200 px-3.5 py-2 text-xs text-red-700"
+              role="alert"
+            ></div>
+
+            <div class="flex flex-wrap items-center gap-2.5 pt-0.5">
+              <button
+                id="reviseBtn"
+                type="button"
+                class="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-semibold text-sm shadow-sm shadow-blue-600/20 transition disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                <svg id="reviseBtnIcon" class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                </svg>
+                <svg id="reviseBtnSpinner" class="hidden w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24">
+                  <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                  <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v4a4 4 0 00-4 4H4z"></path>
+                </svg>
+                <span id="reviseBtnText">按意见修改</span>
+              </button>
+
+              <button
+                id="restartBtn"
+                type="button"
+                class="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-white hover:bg-slate-100 text-slate-700 font-medium text-sm border border-slate-300 transition disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <svg class="w-4 h-4 text-slate-500" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                </svg>
+                <span>重新开始</span>
+              </button>
+            </div>
+          </div>
         </section>
       </div>
     </div>
@@ -570,7 +660,20 @@
     const planContent = document.getElementById('planContent');
     const planStatusTag = document.getElementById('planStatusTag');
 
+    const revisionPanel = document.getElementById('revisionPanel');
+    const revisionBadge = document.getElementById('revisionBadge');
+    const revisionInput = document.getElementById('revisionInput');
+    const revisionChips = document.querySelectorAll('.revision-chip');
+    const revisionErrorBanner = document.getElementById('revisionErrorBanner');
+    const reviseBtn = document.getElementById('reviseBtn');
+    const reviseBtnIcon = document.getElementById('reviseBtnIcon');
+    const reviseBtnSpinner = document.getElementById('reviseBtnSpinner');
+    const reviseBtnText = document.getElementById('reviseBtnText');
+    const restartBtn = document.getElementById('restartBtn');
+
     const ROUTE_COLORS = ['#2563eb', '#0d9488', '#7c3aed', '#ea580c'];
+    const MAX_QUERY_CHARS = 500;
+    const MAX_PREVIOUS_PLAN_CHARS = 6000;
 
     let isPlanning = false;
     let timerInterval = null;
@@ -584,6 +687,13 @@
     let amapLoadPromise = null;
     let currentMapOverlays = [];
     let mapRenderGeneration = 0;
+    // 多轮增量修改记忆状态：记住最初需求与当前最新一版完整行程
+    let originalUserQuery = '';
+    let latestPlanMarkdown = '';
+    let revisionCount = 0;
+    let activeRunIsRevision = false;
+    let backupPlanBeforeRun = '';
+    let backupAmapUriBeforeRun = '';
     const cardMap = new Map();
 
     if (window.marked) {
@@ -646,33 +756,55 @@
       return chips;
     }
 
-    function showError(msg) {
-      errorMessage.textContent = msg || '发生未知错误，请检查网络连接或后端日志后重试。';
+    function showError(msg, isRevisionErr = false) {
+      const text = msg || '发生未知错误，请检查网络连接或后端日志后重试。';
+      errorMessage.textContent = text;
       errorBanner.classList.remove('hidden');
+      if (isRevisionErr || !revisionPanel.classList.contains('hidden')) {
+        revisionErrorBanner.textContent = text;
+        revisionErrorBanner.classList.remove('hidden');
+      }
     }
 
     function hideError() {
       errorBanner.classList.add('hidden');
       errorMessage.textContent = '';
+      revisionErrorBanner.classList.add('hidden');
+      revisionErrorBanner.textContent = '';
     }
 
-    function setPlanningState(active) {
+    function setPlanningState(active, mode = 'initial') {
       isPlanning = active;
       planBtn.disabled = active;
       queryInput.disabled = active;
       exampleTags.forEach((btn) => {
         btn.disabled = active;
       });
+      reviseBtn.disabled = active;
+      restartBtn.disabled = active;
+      revisionInput.disabled = active;
+      revisionChips.forEach((chip) => {
+        chip.disabled = active;
+      });
 
       if (active) {
-        planBtnIcon.classList.add('hidden');
-        planBtnSpinner.classList.remove('hidden');
-        planBtnText.textContent = '正在规划中...';
         agentPulseDot.className = 'w-2.5 h-2.5 rounded-full bg-blue-600 animate-ping';
+        if (mode === 'revision') {
+          reviseBtnIcon.classList.add('hidden');
+          reviseBtnSpinner.classList.remove('hidden');
+          reviseBtnText.textContent = '正在修改中...';
+        } else {
+          planBtnIcon.classList.add('hidden');
+          planBtnSpinner.classList.remove('hidden');
+          planBtnText.textContent = '正在规划中...';
+        }
       } else {
         planBtnIcon.classList.remove('hidden');
         planBtnSpinner.classList.add('hidden');
         planBtnText.textContent = '开始规划';
+        reviseBtnIcon.classList.remove('hidden');
+        reviseBtnSpinner.classList.add('hidden');
+        reviseBtnText.textContent = '按意见修改';
         agentPulseDot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-500';
       }
     }
@@ -697,12 +829,11 @@
       }
     }
 
-    function resetWorkspace() {
+    function resetWorkspace(isRevision = false) {
       hideError();
       cardMap.clear();
       completedToolsCount = 0;
       startedToolsCount = 0;
-      currentAmapUri = '';
       streamingMarkdown = '';
       renderFramePending = false;
 
@@ -715,19 +846,76 @@
       timelineList.classList.remove('hidden');
 
       thinkingBar.classList.remove('hidden');
-      thinkingText.textContent = '正在连接高德官方 MCP 并启动第 1 轮空间推理...';
+      thinkingText.textContent = isRevision
+        ? '正在对照上一版行程分析修改意见并调用高德工具核实...'
+        : '正在连接高德官方 MCP 并启动第 1 轮空间推理...';
 
-      qrCard.classList.add('hidden');
-      qrCanvasWrap.innerHTML = '';
-
-      clearWebTripMap();
+      if (!isRevision) {
+        currentAmapUri = '';
+        qrCard.classList.add('hidden');
+        qrCanvasWrap.innerHTML = '';
+        clearWebTripMap();
+        revisionPanel.classList.add('hidden');
+      }
 
       planEmpty.classList.add('hidden');
       planContent.classList.add('hidden');
       planContent.classList.remove('streaming-cursor');
       planContent.innerHTML = '';
       planLoading.classList.remove('hidden');
-      planStatusTag.textContent = 'Agent 正在实时规划中...';
+      planLoadingHint.textContent = isRevision
+        ? '正在基于上一版底稿局部调整并核实新地点与路线...'
+        : '正在并行调用高德地图工具核实空间与交通数据...';
+      planStatusTag.textContent = isRevision
+        ? 'Agent 正在按意见修改行程...'
+        : 'Agent 正在实时规划中...';
+    }
+
+    function restartFromScratch() {
+      if (isPlanning) return;
+      stopElapsedTimer();
+      hideError();
+      cardMap.clear();
+      completedToolsCount = 0;
+      startedToolsCount = 0;
+      currentAmapUri = '';
+      streamingMarkdown = '';
+      renderFramePending = false;
+      originalUserQuery = '';
+      latestPlanMarkdown = '';
+      revisionCount = 0;
+      activeRunIsRevision = false;
+      backupPlanBeforeRun = '';
+      backupAmapUriBeforeRun = '';
+
+      queryInput.value = '';
+      revisionInput.value = '';
+      revisionBadge.textContent = '以上一版行程为底稿 · 只改点名部分';
+      revisionPanel.classList.add('hidden');
+
+      statRound.textContent = '0';
+      statTools.textContent = '0';
+      statElapsed.textContent = '0.0';
+      agentPulseDot.className = 'w-2.5 h-2.5 rounded-full bg-slate-300';
+      thinkingBar.classList.add('hidden');
+
+      timelineList.innerHTML = '';
+      timelineList.classList.add('hidden');
+      timelineEmpty.classList.remove('hidden');
+
+      qrCard.classList.add('hidden');
+      qrCanvasWrap.innerHTML = '';
+      clearWebTripMap();
+
+      planContent.innerHTML = '';
+      planContent.classList.remove('streaming-cursor');
+      planContent.classList.add('hidden');
+      planLoading.classList.add('hidden');
+      planEmpty.classList.remove('hidden');
+      planStatusTag.textContent = '晴雨双方案 · 真实交通耗时核验';
+
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      queryInput.focus();
     }
 
     function enhanceRenderedHtml(container) {
@@ -1498,7 +1686,7 @@
           handleAnswerReset();
           break;
 
-        case 'final':
+        case 'final': {
           thinkingBar.classList.add('hidden');
           if (typeof evt.rounds_used === 'number') {
             statRound.textContent = String(evt.rounds_used);
@@ -1513,10 +1701,32 @@
           }
           scheduleStreamRender(true);
 
-          planStatusTag.textContent = `✓ 规划完成 · 总耗时 ${Number(evt.total_duration_sec ?? 0).toFixed(1)} 秒`;
+          const cleanLatestPlan = stripAmapUriForDisplay(streamingMarkdown).trim();
+          if (cleanLatestPlan) {
+            // 用最新生成的新行程替换旧底稿，支持连续多轮修改
+            latestPlanMarkdown = cleanLatestPlan;
+            revisionPanel.classList.remove('hidden');
+          }
+
+          if (activeRunIsRevision) {
+            revisionCount += 1;
+            revisionInput.value = '';
+            revisionBadge.textContent = `已完成 ${revisionCount} 次修改 · 可继续微调`;
+            planStatusTag.textContent = `✓ 第 ${revisionCount} 次修改完成 · 总耗时 ${Number(
+              evt.total_duration_sec ?? 0
+            ).toFixed(1)} 秒`;
+          } else {
+            revisionBadge.textContent = '以上一版行程为底稿 · 只改点名部分';
+            planStatusTag.textContent = `✓ 规划完成 · 总耗时 ${Number(evt.total_duration_sec ?? 0).toFixed(1)} 秒`;
+          }
+
           appendTimelineTimingSummary(evt);
-          extractAndRenderAmapQR(streamingMarkdown, evt.amap_uri);
+          extractAndRenderAmapQR(
+            streamingMarkdown,
+            evt.amap_uri || (activeRunIsRevision ? backupAmapUriBeforeRun : '')
+          );
           break;
+        }
 
         case 'error':
           thinkingBar.classList.add('hidden');
@@ -1524,27 +1734,42 @@
           markRunningCardsInterrupted();
           planContent.classList.remove('streaming-cursor');
           planLoading.classList.add('hidden');
-          if (!streamingMarkdown) {
+          if (!streamingMarkdown && activeRunIsRevision && backupPlanBeforeRun) {
+            streamingMarkdown = backupPlanBeforeRun;
+            latestPlanMarkdown = backupPlanBeforeRun;
+            scheduleStreamRender(true);
+            revisionPanel.classList.remove('hidden');
+          } else if (!streamingMarkdown) {
             planEmpty.classList.remove('hidden');
           }
-          planStatusTag.textContent = '规划中断';
-          showError(evt.message || '规划过程中发生错误，请稍后重试。');
+          planStatusTag.textContent = activeRunIsRevision ? '修改中断（已保留上一版行程）' : '规划中断';
+          showError(evt.message || '规划过程中发生错误，请稍后重试。', activeRunIsRevision);
           break;
       }
     }
 
-    async function startPlanning() {
+    async function executePlanStream({ query, isRevision }) {
       if (isPlanning) return;
 
-      const query = queryInput.value.trim();
-      if (!query) {
-        showError('请先输入您的出行需求，或者点击下方的示例按钮快速填入。');
-        queryInput.focus();
-        return;
+      activeRunIsRevision = Boolean(isRevision);
+      backupPlanBeforeRun = activeRunIsRevision ? latestPlanMarkdown : '';
+      backupAmapUriBeforeRun = activeRunIsRevision ? currentAmapUri : '';
+
+      const requestBody = { query };
+      if (activeRunIsRevision && latestPlanMarkdown) {
+        requestBody.previous_plan = latestPlanMarkdown.slice(0, MAX_PREVIOUS_PLAN_CHARS);
+        if (originalUserQuery) {
+          requestBody.original_query = originalUserQuery.slice(0, MAX_QUERY_CHARS);
+        }
+      } else {
+        originalUserQuery = query;
+        latestPlanMarkdown = '';
+        revisionCount = 0;
+        revisionInput.value = '';
       }
 
-      resetWorkspace();
-      setPlanningState(true);
+      resetWorkspace(activeRunIsRevision);
+      setPlanningState(true, activeRunIsRevision ? 'revision' : 'initial');
       startElapsedTimer();
 
       let receivedFinalOrError = false;
@@ -1556,7 +1781,7 @@
             'Content-Type': 'application/json',
             Accept: 'text/event-stream'
           },
-          body: JSON.stringify({ query })
+          body: JSON.stringify(requestBody)
         });
 
         if (!response.ok) {
@@ -1618,15 +1843,65 @@
         markRunningCardsInterrupted();
         planContent.classList.remove('streaming-cursor');
         planLoading.classList.add('hidden');
-        if (!streamingMarkdown) {
+        if (!streamingMarkdown && activeRunIsRevision && backupPlanBeforeRun) {
+          streamingMarkdown = backupPlanBeforeRun;
+          latestPlanMarkdown = backupPlanBeforeRun;
+          scheduleStreamRender(true);
+          revisionPanel.classList.remove('hidden');
+        } else if (!streamingMarkdown) {
           planEmpty.classList.remove('hidden');
         }
-        planStatusTag.textContent = '请求失败';
-        showError(err.message || '网络请求失败，请确认后端服务已启动（uvicorn backend.main:app --reload --port 8000）。');
+        planStatusTag.textContent = activeRunIsRevision ? '修改失败（已保留上一版行程）' : '请求失败';
+        showError(
+          err.message || '网络请求失败，请确认后端服务已启动（uvicorn backend.main:app --reload --port 8000）。',
+          activeRunIsRevision
+        );
       } finally {
         stopElapsedTimer();
         setPlanningState(false);
       }
+    }
+
+    async function startPlanning() {
+      if (isPlanning) return;
+
+      const query = queryInput.value.trim();
+      if (!query) {
+        showError('请先输入您的出行需求，或者点击下方的示例按钮快速填入。');
+        queryInput.focus();
+        return;
+      }
+      if (query.length > MAX_QUERY_CHARS) {
+        showError(`出行需求请控制在 ${MAX_QUERY_CHARS} 字以内（当前 ${query.length} 字），请精简描述后再试。`);
+        queryInput.focus();
+        return;
+      }
+
+      await executePlanStream({ query, isRevision: false });
+    }
+
+    async function startRevision() {
+      if (isPlanning) return;
+
+      if (!latestPlanMarkdown) {
+        showError('当前暂无可修改的行程底稿，请先在左侧输入需求生成第一版行程。', true);
+        queryInput.focus();
+        return;
+      }
+
+      const revisionQuery = revisionInput.value.trim();
+      if (!revisionQuery) {
+        showError('请先输入您的修改意见（例如：下午换个室内的、预算再低点）。', true);
+        revisionInput.focus();
+        return;
+      }
+      if (revisionQuery.length > MAX_QUERY_CHARS) {
+        showError(`修改意见请控制在 ${MAX_QUERY_CHARS} 字以内（当前 ${revisionQuery.length} 字），请精简后再试。`, true);
+        revisionInput.focus();
+        return;
+      }
+
+      await executePlanStream({ query: revisionQuery, isRevision: true });
     }
 
     exampleTags.forEach((btn) => {
@@ -1639,6 +1914,16 @@
       });
     });
 
+    revisionChips.forEach((chip) => {
+      chip.addEventListener('click', () => {
+        if (isPlanning) return;
+        const sampleRevise = chip.getAttribute('data-revise') || '';
+        revisionInput.value = sampleRevise;
+        hideError();
+        revisionInput.focus();
+      });
+    });
+
     planBtn.addEventListener('click', startPlanning);
     queryInput.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -1646,6 +1931,16 @@
         startPlanning();
       }
     });
+
+    reviseBtn.addEventListener('click', startRevision);
+    revisionInput.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        startRevision();
+      }
+    });
+
+    restartBtn.addEventListener('click', restartFromScratch);
 
     fitMapViewBtn.addEventListener('click', () => {
       if (amapInstance && currentMapOverlays.length > 0) {

@@ -216,6 +216,10 @@ def format_friendly_user_error(exc: BaseException) -> str:
 # 单次工具返回给大模型的最大字符数，避免极端情况下撑爆上下文窗口
 MAX_TOOL_OUTPUT_CHARS = 12000
 
+# 多轮修改输入安全长度上限（防止超长底稿撑爆上下文）
+MAX_PREVIOUS_PLAN_CHARS = 6000
+MAX_ORIGINAL_QUERY_CHARS = 500
+
 # 匹配高德专属地图 / 客户端跳转 URI（amapuri://...）
 AMAP_URI_PATTERN = re.compile(r"amapuri://[^\s\"'`<>)\]]+", re.IGNORECASE)
 AMAP_MD_LINK_PATTERN = re.compile(
@@ -300,6 +304,19 @@ DEFAULT_SYSTEM_PROMPT = """你是一位高效的「周末与亲子出行空间�
 4. **💰 预算汇总估算**：用 **1 张简洁的 Markdown 表格**对比列出晴天/雨天的交通、门票、餐饮及总计金额；
 5. **🗺️ 高德专属行程地图提示（严禁输出 amapuri:// 原始链接）**：
    - **在最终输出的 Markdown 正文中，绝对不要写出任何 `amapuri://` 开头的链接、超链接或代码块**！只需用一句中文提示“可查看上方交互地图，或扫描页面左侧二维码用手机高德地图 App 一键打开专属行程路线”即可。
+"""
+
+REVISION_RULES_PROMPT_BLOCK = """
+【多轮增量修改模式特别准则（当前请求附带了上一版行程底稿，请严格执行）】
+1. **先判断是否为全新需求**：
+   - 如果用户本次输入实际是一个**全新出行需求**（例如更换了目的地城市、彻底更换了出行人群或游玩主题），则不必局限于上一版底稿，直接按全新需求查天气、搜景点、核实路线并输出全新完整行程。
+2. **局部修改守则（非全新需求时必须严格遵守）**：
+   - **以底稿为准，只改点名部分**：以上一版行程为底稿，只修改用户明确点名要改的部分（例如用户说“下午换个室内的”，则只把下午时段替换为室内场馆，上午和傍晚/晚上的安排基本保持不变；用户说“预算再低点”，则保留整体日程结构，通过改乘地铁公交、换成免费/低价场馆或下调餐饮及付费项目标准，使单项费用与预算汇总表总计明显降低）。
+   - **未提及内容尽量保留**：用户未提及的出行日期、城市、出发地、同行人、未要求改动的时段地点与游览先后顺序尽量原样保留。
+   - **调用高德工具核实并同步更新地图**：
+     - 同一城市同一日期无需重复查天气，可直接复用底稿天气信息；
+     - 如需替换新地点、新路线，或为了更新专属地图，请在第 1 轮并发调用 `maps_text_search` 获取**新候选点位以及底稿中保留站点的 `id`（poiId）**，第 2 轮并发调用 `maps_search_detail` 获取精确经纬度（`location`），第 3 轮并发调用 `maps_schema_personal_map`（按新版完整行程顺序传入所有核心站点）与关键路段的 `maps_direction_*`，确保网页地图标记和路线与修改后的新行程完全一致！
+   - **必须输出完整的新行程**：最终必须输出修改后的**完整新版 Markdown 行程**（包含天气贴士、完整时间轴、更新后的预算汇总表、专属地图提示），绝对不要只输出改动部分或修改说明！
 """
 
 
@@ -1400,8 +1417,10 @@ class TripAgent:
         on_tool_call: Callable[[dict[str, Any]], None] | None = None,
         on_round_start: Callable[[int, int], None] | None = None,
         on_event: EventCallback | None = None,
+        previous_plan: str | None = None,
+        original_query: str | None = None,
     ) -> dict[str, Any]:
-        """执行 ReAct 循环（同轮多工具并行执行 + 最终答案逐字流式输出），完成出行规划。
+        """执行 ReAct 循环（支持初次规划与基于上一版底稿的多轮增量修改），完成出行规划。
 
         Returns:
             dict:
@@ -1420,6 +1439,16 @@ class TripAgent:
             await self._emit_event(on_event, {"type": "error", "message": err_msg})
             raise ValueError(err_msg)
 
+        clean_prev_plan = self._sanitize_secrets((previous_plan or "").strip())
+        if len(clean_prev_plan) > MAX_PREVIOUS_PLAN_CHARS:
+            clean_prev_plan = (
+                f"{clean_prev_plan[:MAX_PREVIOUS_PLAN_CHARS]}\n...(上一版行程过长，后续已截断)"
+            )
+        clean_orig_query = self._sanitize_secrets((original_query or "").strip())
+        if len(clean_orig_query) > MAX_ORIGINAL_QUERY_CHARS:
+            clean_orig_query = clean_orig_query[:MAX_ORIGINAL_QUERY_CHARS]
+        is_revision = bool(clean_prev_plan)
+
         overall_start = time.perf_counter()
         llm_duration_total = 0.0
         tool_duration_total = 0.0
@@ -1435,10 +1464,32 @@ class TripAgent:
                 runtime_system_prompt = (
                     f"{build_beijing_date_prompt_block()}\n{self.system_prompt}"
                 )
-                messages: list[dict[str, Any]] = [
-                    {"role": "system", "content": runtime_system_prompt},
-                    {"role": "user", "content": user_query.strip()},
-                ]
+                if is_revision:
+                    runtime_system_prompt = (
+                        f"{runtime_system_prompt}\n{REVISION_RULES_PROMPT_BLOCK}"
+                    )
+                    messages: list[dict[str, Any]] = [
+                        {"role": "system", "content": runtime_system_prompt},
+                        {
+                            "role": "user",
+                            "content": clean_orig_query or "请帮我制定周末出行一日游行程",
+                        },
+                        {"role": "assistant", "content": clean_prev_plan},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"请基于上方上一版行程底稿，按以下修改意见调整并输出**完整的新版行程**：\n"
+                                f"{user_query.strip()}\n\n"
+                                "（提醒：若本次并非换城市/换人群等全新需求，请只修改点名部分，未提及的日期、其余时段安排、游览顺序与同行人尽量保持不变；"
+                                "请调用高德工具核实新地点/新路线并调用 `maps_schema_personal_map` 同步更新完整新行程的所有站点地图，最后输出完整行程而非仅改动片段。）"
+                            ),
+                        },
+                    ]
+                else:
+                    messages = [
+                        {"role": "system", "content": runtime_system_prompt},
+                        {"role": "user", "content": user_query.strip()},
+                    ]
 
                 for round_idx in range(1, self.max_iterations + 1):
                     if on_round_start is not None:
@@ -1681,10 +1732,15 @@ class TripAgent:
                             )
 
                 # 已完成第 3 轮工具调用，下一次请求不再提供 tools，追加提示强制模型直接输出最终行程
+                final_force_prompt = (
+                    "信息已足够，请基于上一版底稿（若非全新需求仅修改点名部分、其余尽量保留），直接输出完整的新版最终行程（不要只输出改动部分）"
+                    if is_revision
+                    else "信息已足够，请直接输出最终行程"
+                )
                 messages.append(
                     {
                         "role": "user",
-                        "content": "信息已足够，请直接输出最终行程",
+                        "content": final_force_prompt,
                     }
                 )
                 summary_round = self.max_iterations + 1
@@ -1796,13 +1852,23 @@ class TripAgent:
         )
         return result_payload
 
-    async def stream_events(self, user_query: str) -> AsyncIterator[dict[str, Any]]:
+    async def stream_events(
+        self,
+        user_query: str,
+        previous_plan: str | None = None,
+        original_query: str | None = None,
+    ) -> AsyncIterator[dict[str, Any]]:
         """异步生成器接口：流式逐条产出 `round_start` / `tool_start` / `tool_end` / `answer_delta` / `final` / `error` 事件。"""
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
         async def _producer() -> None:
             try:
-                await self.run(user_query, on_event=queue.put)
+                await self.run(
+                    user_query,
+                    on_event=queue.put,
+                    previous_plan=previous_plan,
+                    original_query=original_query,
+                )
             except Exception:
                 pass
             finally:

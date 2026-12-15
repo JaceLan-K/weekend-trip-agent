@@ -61,6 +61,9 @@ JS_PLACEHOLDER_KEYS = {
 
 # 输入与限流安全配置
 MAX_QUERY_LENGTH = 500
+MAX_ORIGINAL_QUERY_LENGTH = 500
+MAX_PREVIOUS_PLAN_LENGTH = 6000
+MAX_PREVIOUS_PLAN_REJECT_LENGTH = 15000
 RATE_LIMIT_MAX_REQUESTS = 5
 AMAP_PROXY_MAX_REQUESTS = 120
 RATE_LIMIT_WINDOW_SECONDS = 60.0
@@ -192,9 +195,15 @@ app.add_middleware(
 
 
 class PlanStreamRequest(BaseModel):
-    """出行规划请求体。"""
+    """出行规划或增量修改请求体。"""
 
-    query: str = Field(..., description="用户的一句话周末/亲子出行需求")
+    query: str = Field(..., description="用户的一句话周末/亲子出行需求，或继续修改意见")
+    previous_plan: str | None = Field(
+        default=None, description="可选：上一版完整行程文本（传入时按多轮修改处理）"
+    )
+    original_query: str | None = Field(
+        default=None, description="可选：最初的出行需求文本"
+    )
 
 
 def _format_sse_event(payload: dict[str, Any]) -> str:
@@ -376,12 +385,34 @@ async def plan_trip_stream(
     """接收用户出行需求，校验长度与限流后通过 SSE 流式推送 ReAct 每一步工具调用与最终行程。"""
     clean_query = (payload.query or "").strip()
     if not clean_query:
-        raise HTTPException(status_code=400, detail="请输入您的出行需求后再开始规划。")
+        raise HTTPException(status_code=400, detail="请输入您的出行需求或修改意见后再提交。")
     if len(clean_query) > MAX_QUERY_LENGTH:
         raise HTTPException(
             status_code=400,
-            detail=f"出行需求请控制在 {MAX_QUERY_LENGTH} 字以内（当前已输入 {len(clean_query)} 字），请精简描述后再试。",
+            detail=f"输入内容请控制在 {MAX_QUERY_LENGTH} 字以内（当前已输入 {len(clean_query)} 字），请精简描述后再试。",
         )
+
+    raw_prev_plan = (payload.previous_plan or "").strip()
+    if len(raw_prev_plan) > MAX_PREVIOUS_PLAN_REJECT_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"上一版行程内容超长（超过 {MAX_PREVIOUS_PLAN_REJECT_LENGTH} 字上限），请点击「重新开始」发起新规划。",
+        )
+    clean_previous_plan: str | None = None
+    if raw_prev_plan:
+        clean_previous_plan = (
+            f"{raw_prev_plan[:MAX_PREVIOUS_PLAN_LENGTH]}\n...(上一版行程过长，后续已截断)"
+            if len(raw_prev_plan) > MAX_PREVIOUS_PLAN_LENGTH
+            else raw_prev_plan
+        )
+
+    raw_orig_query = (payload.original_query or "").strip()
+    if len(raw_orig_query) > MAX_ORIGINAL_QUERY_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"最初出行需求请控制在 {MAX_ORIGINAL_QUERY_LENGTH} 字以内（当前 {len(raw_orig_query)} 字）。",
+        )
+    clean_original_query: str | None = raw_orig_query or None
 
     client_ip = (
         http_request.client.host
@@ -409,7 +440,11 @@ async def plan_trip_stream(
             emitted_terminal = False
             try:
                 async with agent:
-                    async for event in agent.stream_events(clean_query):
+                    async for event in agent.stream_events(
+                        clean_query,
+                        previous_plan=clean_previous_plan,
+                        original_query=clean_original_query,
+                    ):
                         if event.get("type") in {"final", "error"}:
                             emitted_terminal = True
                         await queue.put(event)
