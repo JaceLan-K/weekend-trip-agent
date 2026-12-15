@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field
 from backend.agent import (
     LLM_PLACEHOLDER_KEYS,
     TripAgent,
+    close_warm_mcp_session,
     format_friendly_user_error,
     format_unpacked_exception_summary,
 )
@@ -61,33 +62,74 @@ JS_PLACEHOLDER_KEYS = {
 # 输入与限流安全配置
 MAX_QUERY_LENGTH = 500
 RATE_LIMIT_MAX_REQUESTS = 5
+AMAP_PROXY_MAX_REQUESTS = 120
 RATE_LIMIT_WINDOW_SECONDS = 60.0
 _ip_request_timestamps: dict[str, deque[float]] = defaultdict(deque)
 _rate_limit_lock = asyncio.Lock()
+
+# 高德 JS API 2.0 地图与路线规划实际使用的 /_AMapService/ 路径严格白名单
+AMAP_PROXY_PATH_WHITELIST: frozenset[str] = frozenset(
+    {
+        "v4/map/styles",
+        "v3/log/init",
+        "v3/direction/walking",
+        "v3/direction/driving",
+        "v3/direction/transit/integrated",
+    }
+)
 
 # 复用高德 JS API 安全代理的直连异步 HTTP 客户端
 _amap_proxy_client: httpx.AsyncClient | None = None
 
 
 def _get_proxy_client() -> httpx.AsyncClient:
-    """获取或初始化用于转发高德 JS API 服务请求的异步客户端（国内域名直连，提升地图加载速度）。"""
+    """获取或初始化用于转发高德 JS API 服务请求的异步客户端（国内域名直连，禁用自动重定向）。"""
     global _amap_proxy_client
     if _amap_proxy_client is None or _amap_proxy_client.is_closed:
         _amap_proxy_client = httpx.AsyncClient(
             trust_env=False,
             timeout=20.0,
-            follow_redirects=True,
+            follow_redirects=False,
         )
     return _amap_proxy_client
 
 
+async def _warmup_mcp_session_and_tools() -> None:
+    """服务启动后在后台预热高德 MCP 热连接与工具列表缓存，消除首次请求的连接握手耗时。"""
+    try:
+        load_dotenv(dotenv_path=ENV_FILE_PATH, override=True)
+        if _read_env_setting("AMAP_API_KEY") in PLACEHOLDER_KEYS:
+            return
+        if _read_env_setting("LLM_API_KEY") in LLM_PLACEHOLDER_KEYS:
+            return
+        if not _read_env_setting("LLM_MODEL"):
+            return
+        async with TripAgent() as warm_agent:
+            _ = len(warm_agent.openai_tools)
+    except Exception as exc:
+        safe_msg = _mask_any_env_secrets(format_unpacked_exception_summary(exc))
+        uvicorn_logger.warning(
+            "后台预热高德 MCP 会话未完成（首次请求时将自动建立连接）：%s", safe_msg
+        )
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    yield
-    global _amap_proxy_client
-    if _amap_proxy_client is not None and not _amap_proxy_client.is_closed:
-        await _amap_proxy_client.aclose()
-        _amap_proxy_client = None
+    warmup_task = asyncio.create_task(_warmup_mcp_session_and_tools())
+    try:
+        yield
+    finally:
+        if not warmup_task.done():
+            warmup_task.cancel()
+            try:
+                await warmup_task
+            except BaseException:
+                pass
+        await close_warm_mcp_session()
+        global _amap_proxy_client
+        if _amap_proxy_client is not None and not _amap_proxy_client.is_closed:
+            await _amap_proxy_client.aclose()
+            _amap_proxy_client = None
 
 
 def _read_env_setting(key: str) -> str:
@@ -111,24 +153,27 @@ def _get_amap_js_security_code() -> str:
     return "" if val in JS_PLACEHOLDER_KEYS else val
 
 
-async def _enforce_ip_rate_limit(client_ip: str) -> None:
-    """滑动窗口限流：每个 IP 在 60 秒内最多允许发起 5 次规划请求。"""
+async def _enforce_ip_rate_limit(
+    bucket_key: str,
+    max_requests: int = RATE_LIMIT_MAX_REQUESTS,
+) -> None:
+    """滑动窗口限流：按桶键（如规划接口 IP 或地图代理 IP）限制 60 秒内的最大请求次数。"""
     now_mono = time.monotonic()
     cutoff = now_mono - RATE_LIMIT_WINDOW_SECONDS
     async with _rate_limit_lock:
-        dq = _ip_request_timestamps[client_ip]
+        dq = _ip_request_timestamps[bucket_key]
         while dq and dq[0] <= cutoff:
             dq.popleft()
-        if len(dq) >= RATE_LIMIT_MAX_REQUESTS:
+        if len(dq) >= max_requests:
             raise HTTPException(status_code=429, detail="请求太频繁，请稍后再试")
         dq.append(now_mono)
 
         if len(_ip_request_timestamps) > 512:
-            stale_ips = [
-                ip for ip, q in _ip_request_timestamps.items() if not q or q[-1] <= cutoff
+            stale_keys = [
+                k for k, q in _ip_request_timestamps.items() if not q or q[-1] <= cutoff
             ]
-            for ip in stale_ips:
-                _ip_request_timestamps.pop(ip, None)
+            for k in stale_keys:
+                _ip_request_timestamps.pop(k, None)
 
 
 app = FastAPI(
@@ -210,11 +255,31 @@ async def get_map_config(http_request: Request) -> dict[str, str]:
     include_in_schema=False,
 )
 async def proxy_amap_js_service(subpath: str, http_request: Request) -> Response:
-    """高德 JS API 2.0 安全密钥代理转发：
+    """高德 JS API 2.0 安全密钥代理转发（含严格路径白名单与 IP 限流）：
     - `/_AMapService/v4/map/styles` -> `https://webapi.amap.com/v4/map/styles`
-    - 其余 `/_AMapService/*`        -> `https://restapi.amap.com/*`
+    - 其余白名单内路径              -> `https://restapi.amap.com/*`
     自动在服务端追加 `jscode=AMAP_JS_SECURITY_CODE`，前端全程不接触安全密钥。
     """
+    clean_subpath = subpath.strip("/")
+    if (
+        not clean_subpath
+        or ".." in clean_subpath
+        or "://" in clean_subpath
+        or clean_subpath.startswith("@")
+        or clean_subpath not in AMAP_PROXY_PATH_WHITELIST
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="禁止访问：该地图代理路径不在允许的白名单内。",
+        )
+
+    client_ip = (
+        http_request.client.host
+        if http_request.client and http_request.client.host
+        else "unknown"
+    )
+    await _enforce_ip_rate_limit(f"map_proxy:{client_ip}", AMAP_PROXY_MAX_REQUESTS)
+
     if not _get_amap_js_key():
         uvicorn_logger.warning("未配置 AMAP_JS_KEY，已安全跳过 /_AMapService 代理请求。")
         return Response(
@@ -223,17 +288,8 @@ async def proxy_amap_js_service(subpath: str, http_request: Request) -> Response
             media_type="application/json",
         )
 
-    clean_subpath = subpath.lstrip("/")
-    if (
-        not clean_subpath
-        or ".." in clean_subpath
-        or "://" in clean_subpath
-        or clean_subpath.startswith("@")
-    ):
-        raise HTTPException(status_code=400, detail="非法的地图代理路径。")
-
-    if clean_subpath == "v4/map/styles" or clean_subpath.startswith("v4/map/styles/"):
-        upstream_base = f"https://webapi.amap.com/{clean_subpath}"
+    if clean_subpath == "v4/map/styles":
+        upstream_base = "https://webapi.amap.com/v4/map/styles"
     else:
         upstream_base = f"https://restapi.amap.com/{clean_subpath}"
 

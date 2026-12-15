@@ -26,8 +26,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Callable
 
+import anyio
 from dotenv import dotenv_values, load_dotenv
+import httpx
 from openai import AsyncOpenAI
+
+try:
+    import httpx2 as _httpx2  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover
+    _httpx2 = None  # type: ignore[assignment]
 
 try:
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -65,6 +72,44 @@ JS_MAP_PLACEHOLDER_KEYS = {
 PROJECT_ROOT_DIR = Path(__file__).resolve().parent.parent
 DOTENV_PATH = PROJECT_ROOT_DIR / ".env"
 
+# 进程级高德 MCP 工具列表缓存（首次拉取转换后全局复用，避免每次请求重复调用 list_tools）
+_CACHED_MCP_TOOLS: list[dict[str, Any]] | None = None
+_CACHED_OPENAI_TOOLS: list[dict[str, Any]] | None = None
+_TOOLS_CACHE_LOCK = asyncio.Lock()
+
+# 进程级高德 MCP 热连接槽位（空闲时跨请求复用已握手的会话与底层 TLS 连接池，大幅降低首轮握手延迟）
+_WARM_POOL_LOCK = asyncio.Lock()
+_WARM_MCP_CLIENT: AmapMCPClient | None = None
+_WARM_HOLDER_TASK: asyncio.Task[None] | None = None
+_WARM_STOP_EVENT: asyncio.Event | None = None
+_WARM_API_KEY: str = ""
+_WARM_CHECKED_OUT: bool = False
+
+# 最多允许的工具调用轮数（第 3 轮工具返回后强制不再提供 tools 直接生成最终行程）
+MAX_TOOL_ROUNDS = 3
+
+
+async def close_warm_mcp_session() -> None:
+    """服务关闭时安全释放进程级预热的高德 MCP 会话。"""
+    global _WARM_MCP_CLIENT, _WARM_HOLDER_TASK, _WARM_STOP_EVENT, _WARM_API_KEY, _WARM_CHECKED_OUT
+    async with _WARM_POOL_LOCK:
+        stop_evt = _WARM_STOP_EVENT
+        holder_task = _WARM_HOLDER_TASK
+        _WARM_MCP_CLIENT = None
+        _WARM_HOLDER_TASK = None
+        _WARM_STOP_EVENT = None
+        _WARM_API_KEY = ""
+        _WARM_CHECKED_OUT = False
+
+    if stop_evt is not None:
+        stop_evt.set()
+    if holder_task is not None:
+        try:
+            await asyncio.wait_for(holder_task, timeout=3.0)
+        except BaseException:
+            if not holder_task.done():
+                holder_task.cancel()
+
 
 def is_amap_js_key_configured() -> bool:
     """检查当前 `.env` 是否配置了有效的 `AMAP_JS_KEY`（未配置或被注释时返回 False）。"""
@@ -95,6 +140,37 @@ def format_unpacked_exception_summary(exc: BaseException) -> str:
     leaves = unpack_exception_causes(exc)
     parts = [f"{type(item).__name__}: {item}" for item in leaves]
     return " | ".join(parts)
+
+
+def is_recoverable_mcp_disconnect(exc: BaseException) -> bool:
+    """按异常类型与错误信息判断是否属于高德 MCP 连接断开（不依赖滞后的 `is_connected` 属性）。"""
+    recoverable_types: list[type[BaseException]] = [
+        httpx.ConnectError,
+        anyio.ClosedResourceError,
+        anyio.BrokenResourceError,
+        anyio.EndOfStream,
+    ]
+    if _httpx2 is not None and hasattr(_httpx2, "ConnectError"):
+        recoverable_types.append(_httpx2.ConnectError)
+    recoverable_tuple = tuple(recoverable_types)
+
+    candidates: list[BaseException] = []
+    for leaf in unpack_exception_causes(exc):
+        candidates.append(leaf)
+        if leaf.__cause__ is not None:
+            candidates.append(leaf.__cause__)
+        if leaf.__context__ is not None:
+            candidates.append(leaf.__context__)
+
+    for item in candidates:
+        if isinstance(item, recoverable_tuple):
+            return True
+        cls_name = type(item).__name__.lower()
+        if cls_name in {"connecterror", "closedresourceerror", "brokenresourceerror"}:
+            return True
+        if "connection closed" in str(item).lower():
+            return True
+    return False
 
 
 def format_friendly_user_error(exc: BaseException) -> str:
@@ -206,25 +282,24 @@ def build_beijing_date_prompt_block(now: datetime | None = None) -> str:
 
 DEFAULT_SYSTEM_PROMPT = """你是一位高效的「周末与亲子出行空间智能规划师」，能够通过高德地图官方工具为用户提供真实、可靠、轻松的出行方案。
 
-【核心提速与并发调用准则（必须严格遵守）】
-1. **禁止一轮只调一个工具，最大化同轮并发**：
-   - **第 1 轮必须一次性并发发出所有基础查询**：在同一轮 `tool_calls` 中**同时**调用 `maps_weather`（目的地天气）+ `maps_text_search`（晴天室外精选景点）+ `maps_text_search`（雨天室内备选场馆）+ 出发地坐标查询（若用户指定了出发地则用 `maps_geo`；若未指定具体起点，默认选取该城市交通便利的市中心代表性地标一并查好坐标）。
-2. **精选点位、直接复用数据、杜绝冗余查询**：
-   - 一日游贵精不贵多：晴天主方案精选 **2 个**核心点位，雨天备选精选 **1~2 个**室内场馆即可，切勿对大批量候选景点逐个查详情！
-   - 对话历史中已获取的经纬度坐标、POI ID、地址或天气信息必须**直接复用**，严禁重复调用同一工具查询同一对象！若 `maps_text_search` 已返回所需信息，不要再重复调用 `maps_search_detail`；仅当缺少坐标时，才对最终入选的 2~4 个点位在**同一轮一次性并行**补查。
-3. **路线核实与专属地图同轮并行完成**：
-   - 拿到入选点位坐标后，在**同一轮**中一次性并行调用核心通勤路段的路径规划工具（公交地铁 `maps_direction_transit_integrated`、驾车 `maps_direction_driving` 或步行 `maps_direction_walking`，仅测算最终入选的 2~3 段关键路线即可），并在条件具备时**同轮或下一轮调用 `maps_schema_personal_map`** 生成高德专属行程地图。
-   - 正常情况下请在 **2~3 轮工具调用**内完成全部信息收集，随后立即输出最终行程方案！
+【严格 3 轮工具调用预算准则（系统最多只允许 3 轮工具调用，每轮控制在 3~4 个工具以内并发发出）】
+1. **第 1 轮（并发查天气 + 搜晴雨候选景点，总数 3~4 个工具）**：
+   - 在同一轮 `tool_calls` 中同时发出：`maps_weather`（目的地天气）+ 1 个晴天室外核心景点的 `maps_text_search`（关键词用单个明确词，如“动物园”或“森林公园”，勿拼多个空格词）+ 1 个雨天室内场馆的 `maps_text_search`（如“自然博物馆”或“博物馆”）；若用户指定了具体出发地（如“北京国贸”），同轮用 `maps_text_search` 或 `maps_geo` 一并查出起点（整轮不超过 4 个工具）。
+2. **第 2 轮（并发查入选点位详情坐标，总数不超过 3 个工具）**：
+   - 晴天主方案精选 **2 个**点位（或爬山 1~2 个点位），雨天备选精选 **1~2 个**室内场馆；直接根据第 1 轮拿到的 `id`（即 `poiId`），一次性并发调用 `maps_search_detail` 获取精确经纬度（`location`）与开放信息（整轮最多调 **3 个** `maps_search_detail`，切勿再调 `maps_text_search` 搜新词，已有坐标直接复用！）。
+3. **第 3 轮（最后一轮工具机会：必调 `maps_schema_personal_map` + 1~2 段核心路线耗时，总数不超过 3 个工具）**：
+   - 第 3 轮结束后系统将立即关闭所有工具！因此**必须在第 3 轮同一批 `tool_calls` 中同时调用**：
+     ① **`maps_schema_personal_map`（必调！）**：将第 2 轮已拿到真实经纬度（`lon`、`lat`）和 `poiId` 的游览点位按行程顺序填入 `lineList`（只放已有 `poiId` 和坐标的真实景点/起点，切勿为缺 `poiId` 的点位再额外搜一轮！）；
+     ② **1~2 个核心路段的路径规划工具**（`maps_direction_driving` / `maps_direction_transit_integrated` / `maps_direction_walking`）核实交通耗时（整轮总工具数不超过 3 个）。
 
-【最终行程输出规范（中文 Markdown）】
-拿到工具数据后立即输出排版美观的 Markdown 行程，必须包含：
-1. **🌤️ 目的地天气与出行贴士**：结合目标出行日期的天气预报给出穿搭/带娃贴士；
-2. **🌞 晴天主方案（时间轴行程）**：按时间段列出每站安排，注明【交通方式 + 高德核实耗时】、【游玩亮点】、【单项费用估算】；
-3. **🌧️ 雨天备选方案（时间轴行程）**：按时间段给出室内轻松替代路线，同样注明【交通方式 + 耗时】、【场馆亮点】、【费用估算】；
-4. **💰 预算汇总估算**：使用 **Markdown 表格**清晰列出交通、门票、餐饮及总计金额；
+【最终行程输出规范（中文 Markdown · 精炼清晰，全文控制在 800~1000 字左右）】
+拿到工具数据后立即输出结构清晰、紧凑实用的 Markdown 行程（不写客套寒暄），必须包含：
+1. **🌤️ 目的地天气与出行贴士**：结合目标出行日期的天气预报给出 2~3 条简明穿搭/装备贴士；
+2. **🌞 晴天主方案（时间轴行程）**：按时间段列出安排，注明【交通方式 + 高德核实耗时】、【游玩亮点】、【单项费用估算】；
+3. **🌧️ 雨天备选方案（时间轴行程）**：按时间段给出室内轻松替代路线，注明【交通方式 + 耗时】、【场馆亮点】、【费用估算】；
+4. **💰 预算汇总估算**：用 **1 张简洁的 Markdown 表格**对比列出晴天/雨天的交通、门票、餐饮及总计金额；
 5. **🗺️ 高德专属行程地图提示（严禁输出 amapuri:// 原始链接）**：
-   - 请务必调用 `maps_schema_personal_map` 工具，且传入 `lineList` 的点位必须严格按照行程游览先后顺序排列，并直接使用前序高德工具查得的真实经纬度与 POI ID（严禁编造坐标）；
-   - **在最终输出的 Markdown 正文中，绝对不要写出任何 `amapuri://` 开头的链接、超链接或代码块**！只需用一句中文提示“可扫描页面左侧二维码，用手机高德地图 App 一键打开专属行程路线”即可。
+   - **在最终输出的 Markdown 正文中，绝对不要写出任何 `amapuri://` 开头的链接、超链接或代码块**！只需用一句中文提示“可查看上方交互地图，或扫描页面左侧二维码用手机高德地图 App 一键打开专属行程路线”即可。
 """
 
 
@@ -251,7 +326,7 @@ class TripAgent:
         llm_model: str | None = None,
         llm_thinking: str | None = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
-        max_iterations: int = 8,
+        max_iterations: int = MAX_TOOL_ROUNDS,
     ) -> None:
         """初始化 TripAgent，自动从 `.env` 读取大模型、思考模式与高德配置（不打印任何密钥）。"""
         load_dotenv()
@@ -291,8 +366,8 @@ class TripAgent:
             else "disabled"
         )
         self.system_prompt = system_prompt
-        # max_iterations 保持不超过 8，防止过多轮次拖慢响应
-        self.max_iterations = min(8, max(1, max_iterations))
+        # 限制工具调用轮数最多 3 轮（第 3 轮工具返回后强制不再提供 tools 直接生成最终行程）
+        self.max_iterations = min(MAX_TOOL_ROUNDS, max(1, max_iterations))
 
         # 初始化 OpenAI 兼容异步客户端
         client_kwargs: dict[str, Any] = {
@@ -304,10 +379,13 @@ class TripAgent:
         self._llm_client = AsyncOpenAI(**client_kwargs)
 
         # 初始化或复用高德 MCP 客户端（使用独立后台协程持有长连接，隔离底层 anyio.TaskGroup 异常，防止单次请求抖动中断整个 Agent）
+        self._allow_warm_pool = mcp_client is None
+        self._owns_warm_slot = False
         self._mcp_client = mcp_client if mcp_client is not None else AmapMCPClient()
         self._mcp_holder_task: asyncio.Task[None] | None = None
         self._mcp_stop_event: asyncio.Event | None = None
         self._mcp_reconnect_lock = asyncio.Lock()
+        self._mcp_session_gen = 0
         self._in_context = False
 
         # 缓存从高德 MCP 动态获取并转换后的工具列表
@@ -320,15 +398,54 @@ class TripAgent:
         return list(self._openai_tools)
 
     async def _start_isolated_mcp_session(self) -> None:
-        """在独立后台 Task 中打开 MCP 会话，避免 `mcp` 底层 `anyio.TaskGroup` 将单个请求的网络抖动扩散取消主流程。"""
+        """在独立后台 Task 中打开或检出预热的 MCP 会话，避免 `mcp` 底层 `anyio.TaskGroup` 将网络抖动扩散取消主流程。"""
+        global _WARM_MCP_CLIENT, _WARM_HOLDER_TASK, _WARM_STOP_EVENT, _WARM_API_KEY, _WARM_CHECKED_OUT
+
         if not hasattr(self._mcp_client, "__aenter__"):
             return
-        if getattr(self._mcp_client, "is_connected", False) and (
-            self._mcp_holder_task is None or not self._mcp_holder_task.done()
+        if self._mcp_holder_task is not None and not self._mcp_holder_task.done():
+            return
+        if (
+            self._mcp_session_gen == 0
+            and getattr(self._mcp_client, "_session", None) is not None
         ):
+            self._mcp_session_gen += 1
             return
 
-        await self._stop_isolated_mcp_session()
+        # 若允许使用进程级热连接池且当前槽位空闲，直接零延迟检出复用已建立的高德 MCP 会话
+        if self._allow_warm_pool and isinstance(self._mcp_client, AmapMCPClient):
+            target_key = self._mcp_client._api_key
+            stale_stop: asyncio.Event | None = None
+            stale_task: asyncio.Task[None] | None = None
+            async with _WARM_POOL_LOCK:
+                if not _WARM_CHECKED_OUT:
+                    if (
+                        _WARM_MCP_CLIENT is not None
+                        and _WARM_HOLDER_TASK is not None
+                        and not _WARM_HOLDER_TASK.done()
+                        and _WARM_API_KEY == target_key
+                    ):
+                        self._mcp_client = _WARM_MCP_CLIENT
+                        self._mcp_holder_task = _WARM_HOLDER_TASK
+                        self._mcp_stop_event = _WARM_STOP_EVENT
+                        _WARM_CHECKED_OUT = True
+                        self._owns_warm_slot = True
+                        self._mcp_session_gen += 1
+                        return
+                    # 槽位空闲但尚无连接或旧连接已失效，先标记检出并在本请求完成后归还槽位
+                    stale_stop = _WARM_STOP_EVENT
+                    stale_task = _WARM_HOLDER_TASK
+                    _WARM_MCP_CLIENT = None
+                    _WARM_HOLDER_TASK = None
+                    _WARM_STOP_EVENT = None
+                    _WARM_CHECKED_OUT = True
+                    self._owns_warm_slot = True
+            if stale_stop is not None:
+                stale_stop.set()
+            if stale_task is not None and not stale_task.done():
+                stale_task.cancel()
+
+        await self._stop_isolated_mcp_session(release_warm_slot=False)
 
         loop = asyncio.get_running_loop()
         ready_fut: asyncio.Future[None] = loop.create_future()
@@ -354,14 +471,77 @@ class TripAgent:
 
         self._mcp_stop_event = stop_evt
         self._mcp_holder_task = asyncio.create_task(_holder())
-        await ready_fut
+        try:
+            await ready_fut
+        except BaseException:
+            if self._owns_warm_slot:
+                async with _WARM_POOL_LOCK:
+                    _WARM_CHECKED_OUT = False
+                self._owns_warm_slot = False
+            raise
+        self._mcp_session_gen += 1
 
-    async def _stop_isolated_mcp_session(self) -> None:
-        """安全通知并等待独立后台 MCP 会话协程退出。"""
+    async def _discard_and_reopen_mcp_session(self) -> None:
+        """强制丢弃已断线的旧 MCP 会话，重新建立全新会话连接。"""
+        keep_warm_ownership = self._owns_warm_slot
+        await self._stop_isolated_mcp_session(release_warm_slot=False)
+        self._owns_warm_slot = keep_warm_ownership
+        if isinstance(self._mcp_client, AmapMCPClient):
+            self._mcp_client = AmapMCPClient(
+                api_key=self._mcp_client._api_key,
+                base_url=self._mcp_client._base_url,
+                read_timeout_seconds=self._mcp_client._read_timeout_seconds,
+                http_client=self._mcp_client._http_client,
+            )
+        else:
+            for attr, val in (("_session", None), ("_exit_stack", None), ("is_connected", False)):
+                if hasattr(self._mcp_client, attr):
+                    try:
+                        setattr(self._mcp_client, attr, val)
+                    except AttributeError:
+                        pass
+
+        # 直接在当前槽位开启新连接（若原本持有热槽位，保持检出状态以便请求结束时归还新连接）
+        saved_allow = self._allow_warm_pool
+        self._allow_warm_pool = False
+        try:
+            await self._start_isolated_mcp_session()
+        finally:
+            self._allow_warm_pool = saved_allow
+
+    async def _stop_isolated_mcp_session(self, release_warm_slot: bool = True) -> None:
+        """安全归还预热会话槽位，或通知独立后台 MCP 会话协程退出。"""
+        global _WARM_MCP_CLIENT, _WARM_HOLDER_TASK, _WARM_STOP_EVENT, _WARM_API_KEY, _WARM_CHECKED_OUT
+
+        if (
+            release_warm_slot
+            and self._owns_warm_slot
+            and isinstance(self._mcp_client, AmapMCPClient)
+            and self._mcp_holder_task is not None
+            and not self._mcp_holder_task.done()
+        ):
+            async with _WARM_POOL_LOCK:
+                _WARM_MCP_CLIENT = self._mcp_client
+                _WARM_HOLDER_TASK = self._mcp_holder_task
+                _WARM_STOP_EVENT = self._mcp_stop_event
+                _WARM_API_KEY = self._mcp_client._api_key
+                _WARM_CHECKED_OUT = False
+            self._mcp_holder_task = None
+            self._mcp_stop_event = None
+            self._owns_warm_slot = False
+            return
+
         stop_evt = self._mcp_stop_event
         holder_task = self._mcp_holder_task
         self._mcp_stop_event = None
         self._mcp_holder_task = None
+        if release_warm_slot and self._owns_warm_slot:
+            async with _WARM_POOL_LOCK:
+                _WARM_MCP_CLIENT = None
+                _WARM_HOLDER_TASK = None
+                _WARM_STOP_EVENT = None
+                _WARM_CHECKED_OUT = False
+            self._owns_warm_slot = False
 
         if stop_evt is not None:
             stop_evt.set()
@@ -424,7 +604,36 @@ class TripAgent:
             return []
 
     async def initialize(self) -> list[dict[str, Any]]:
-        """调用高德 MCP `list_tools()`，并将全部工具自动转换成 OpenAI `tools` 格式。"""
+        """获取高德 MCP 工具列表并转换成 OpenAI `tools` 格式（进程内首次获取后全局缓存复用）。"""
+        global _CACHED_MCP_TOOLS, _CACHED_OPENAI_TOOLS
+
+        use_process_cache = isinstance(self._mcp_client, AmapMCPClient)
+        if (
+            use_process_cache
+            and _CACHED_MCP_TOOLS is not None
+            and _CACHED_OPENAI_TOOLS is not None
+        ):
+            self._mcp_tools = copy.deepcopy(_CACHED_MCP_TOOLS)
+            self._openai_tools = copy.deepcopy(_CACHED_OPENAI_TOOLS)
+            return self.openai_tools
+
+        if use_process_cache:
+            async with _TOOLS_CACHE_LOCK:
+                if _CACHED_MCP_TOOLS is None or _CACHED_OPENAI_TOOLS is None:
+                    raw_tools = await self._mcp_client.list_tools()
+                    converted = [
+                        self._mcp_tool_to_openai_tool(tool) for tool in raw_tools
+                    ]
+                    _CACHED_MCP_TOOLS = copy.deepcopy(raw_tools)
+                    _CACHED_OPENAI_TOOLS = copy.deepcopy(converted)
+                    logger.info(
+                        "首次拉取并缓存高德 MCP 工具列表：共 %d 个工具（后续请求进程内直接复用）",
+                        len(raw_tools),
+                    )
+                self._mcp_tools = copy.deepcopy(_CACHED_MCP_TOOLS)
+                self._openai_tools = copy.deepcopy(_CACHED_OPENAI_TOOLS)
+                return self.openai_tools
+
         raw_tools = await self._mcp_client.list_tools()
         self._mcp_tools = raw_tools
         self._openai_tools = [
@@ -983,34 +1192,103 @@ class TripAgent:
         tool_name: str,
         parsed_args: dict[str, Any],
     ) -> dict[str, Any]:
-        """调用高德 MCP 工具；若因前序请求网络波动导致长连接已断开，自动重连一次后重试。"""
-        if hasattr(self._mcp_client, "__aenter__") and not getattr(
-            self._mcp_client, "is_connected", False
-        ):
+        """调用高德 MCP 工具；按异常类型（ConnectError / ClosedResourceError / 'connection closed'）判定断线，丢弃旧会话重连重试 1 次。"""
+        if hasattr(self._mcp_client, "__aenter__") and self._mcp_session_gen == 0:
             async with self._mcp_reconnect_lock:
-                if not getattr(self._mcp_client, "is_connected", False):
+                if self._mcp_session_gen == 0:
                     await self._start_isolated_mcp_session()
 
+        gen_before = self._mcp_session_gen
         try:
             return await self._mcp_client.call_tool(tool_name, parsed_args)
         except Exception as first_exc:
-            # 若底层连接刚刚被断开，安全重建会话并自动重试 1 次
-            if hasattr(self._mcp_client, "__aenter__") and not getattr(
-                self._mcp_client, "is_connected", False
+            if hasattr(self._mcp_client, "__aenter__") and is_recoverable_mcp_disconnect(
+                first_exc
             ):
                 first_reason = self._sanitize_secrets(
                     format_unpacked_exception_summary(first_exc)
                 )
                 logger.warning(
-                    "工具 `%s` 调用时检测到 MCP 连接已断开（%s），正在自动重连重试...",
+                    "工具 `%s` 调用捕获断线异常（%s），正在丢弃旧会话并重建连接重试 1 次...",
                     tool_name,
                     first_reason,
                 )
                 async with self._mcp_reconnect_lock:
-                    if not getattr(self._mcp_client, "is_connected", False):
-                        await self._start_isolated_mcp_session()
+                    if self._mcp_session_gen == gen_before:
+                        await self._discard_and_reopen_mcp_session()
                 return await self._mcp_client.call_tool(tool_name, parsed_args)
             raise
+
+    @staticmethod
+    def _compact_data_for_llm(tool_name: str, data: Any) -> str | None:
+        """精简高德返回结果中的超长坐标串（polyline）与冗余列表，保留核心空间字段以加速大模型推理。"""
+        if not isinstance(data, dict):
+            return None
+
+        # 1) POI 搜索结果：过滤纯停车场干扰项（有足够景点时），保留前 8 条核心 POI 信息
+        if isinstance(data.get("pois"), list):
+            raw_pois = [p for p in data["pois"] if isinstance(p, dict)]
+            non_parking = [
+                p for p in raw_pois if "停车场" not in str(p.get("name") or "")
+            ]
+            chosen = non_parking if len(non_parking) >= 3 else raw_pois
+            keep_keys = (
+                "id",
+                "name",
+                "address",
+                "location",
+                "cityname",
+                "adname",
+                "type",
+                "biz_ext",
+                "distance",
+            )
+            slim_pois = [
+                {k: p[k] for k in keep_keys if p.get(k) not in (None, "", [])}
+                for p in chosen[:8]
+            ]
+            return json.dumps(
+                {"total_found": len(raw_pois), "pois": slim_pois},
+                ensure_ascii=False,
+            )
+
+        # 2) POI 详情：剔除冗长图片 URL 列表，完整保留 id、location、开放时间、票价等关键字段
+        if tool_name == "maps_search_detail" or ("photos" in data and "location" in data):
+            slim_detail = {
+                k: v
+                for k, v in data.items()
+                if k != "photos" and v not in (None, "", [])
+            }
+            return json.dumps(slim_detail, ensure_ascii=False)
+
+        # 3) 路径规划：递归剥离数千字符的 polyline / tmcs 轨迹串，保留前 2 条推荐方案的距离、耗时与换乘信息
+        if "direction" in tool_name or "route" in data or "paths" in data or "transits" in data:
+            drop_keys = {"polyline", "tmcs", "cities", "districts"}
+
+            def _strip_heavy(obj: Any, depth: int = 0) -> Any:
+                if depth > 7:
+                    return None
+                if isinstance(obj, dict):
+                    out: dict[str, Any] = {}
+                    for k, v in obj.items():
+                        if k in drop_keys or v in (None, "", []):
+                            continue
+                        if k in ("paths", "transits") and isinstance(v, list):
+                            out[k] = [_strip_heavy(x, depth + 1) for x in v[:2]]
+                        elif k == "steps" and isinstance(v, list):
+                            out[k] = [_strip_heavy(x, depth + 1) for x in v[:10]]
+                        else:
+                            cleaned_v = _strip_heavy(v, depth + 1)
+                            if cleaned_v not in (None, "", []):
+                                out[k] = cleaned_v
+                    return out
+                if isinstance(obj, list):
+                    return [_strip_heavy(x, depth + 1) for x in obj[:6]]
+                return obj
+
+            return json.dumps(_strip_heavy(data), ensure_ascii=False)
+
+        return None
 
     async def _execute_single_tool(
         self,
@@ -1060,12 +1338,21 @@ class TripAgent:
                 raw_output = json.dumps(mcp_result["data"], ensure_ascii=False)
             raw_output = self._sanitize_secrets(raw_output)
 
-            if len(raw_output) > MAX_TOOL_OUTPUT_CHARS:
+            compacted = (
+                None
+                if is_error or "amapuri://" in raw_output.lower()
+                else self._compact_data_for_llm(tool_name, mcp_result.get("data"))
+            )
+            effective_output = (
+                self._sanitize_secrets(compacted) if compacted else raw_output
+            )
+
+            if len(effective_output) > MAX_TOOL_OUTPUT_CHARS:
                 tool_feedback = (
-                    f"{raw_output[:MAX_TOOL_OUTPUT_CHARS]}\n...(结果过长，已截断后续内容)"
+                    f"{effective_output[:MAX_TOOL_OUTPUT_CHARS]}\n...(结果过长，已截断后续内容)"
                 )
             else:
-                tool_feedback = raw_output or "工具调用成功，返回内容为空。"
+                tool_feedback = effective_output or "工具调用成功，返回内容为空。"
 
             if is_error:
                 tool_feedback = f"工具 `{tool_name}` 返回错误：{tool_feedback}"
@@ -1222,11 +1509,11 @@ class TripAgent:
                     messages.append(assistant_history_item)
 
                     # 预先按原顺序分配 step 编号，并用 asyncio.gather 并行执行本轮所有工具调用
-                    # 使用信号量控制瞬时并发不超过 2（匹配高德个人开发者 Key 的 QPS 配额，避免触发限流或连接重置）
+                    # 使用信号量控制瞬时并发为 3（匹配高德个人开发者 Key 的 3 QPS 配额）
                     base_step = step_counter
                     step_counter += len(tool_calls)
                     tool_batch_start = time.perf_counter()
-                    amap_qps_sem = asyncio.Semaphore(2)
+                    amap_qps_sem = asyncio.Semaphore(3)
 
                     async def _run_parallel_tool(
                         batch_offset: int,
@@ -1255,7 +1542,7 @@ class TripAgent:
                         )
 
                         if batch_offset > 0:
-                            await asyncio.sleep(batch_offset * 0.12)
+                            await asyncio.sleep(batch_offset * 0.04)
 
                         async with amap_qps_sem:
                             feedback, t_item = await self._execute_single_tool(
@@ -1375,18 +1662,42 @@ class TripAgent:
                                 }
                             )
 
-                # 若达到最大循环轮数（8 轮）仍未结束，强制请求模型流式汇总最终行程方案
+                    # 在第 1、2 轮工具结果末尾附加剩余轮次倒计时提醒，确保模型在第 3 轮（最后一轮工具机会）准时调用专属地图工具
+                    if messages and messages[-1].get("role") == "tool":
+                        if round_idx == 1 and self.max_iterations == 3:
+                            messages[-1]["content"] += (
+                                "\n\n【系统轮次进度：已完成第 1/3 轮工具调用。第 2 轮请仅针对最终选定的最多 3 个核心点位并发调用 "
+                                "`maps_search_detail` 获取坐标（勿再搜新词），以便第 3 轮生成专属地图与核实路线！】"
+                            )
+                        elif (
+                            round_idx == self.max_iterations - 1
+                            and latest_tool_amap_uri is None
+                        ):
+                            messages[-1]["content"] += (
+                                f"\n\n【系统最后轮次提醒：已完成第 {round_idx}/{self.max_iterations} 轮工具调用！"
+                                f"下一轮（第 {self.max_iterations} 轮）是最后一次调用工具的机会，结束后将关闭全部工具。"
+                                "请务必在下一轮同一批 tool_calls 中并发调用：① `maps_schema_personal_map`（必调！使用已获取真实经纬度与 poiId 的点位生成专属行程地图）"
+                                "+ ② 1~2 段核心路径规划工具（总调用数不超过 3 个）！】"
+                            )
+
+                # 已完成第 3 轮工具调用，下一次请求不再提供 tools，追加提示强制模型直接输出最终行程
                 messages.append(
                     {
                         "role": "user",
-                        "content": (
-                            f"已达到最大工具调用轮数上限（{self.max_iterations} 轮）。"
-                            "请勿再请求工具，立即基于目前已获取的天气、候选景点与交通耗时信息，"
-                            "输出完整的「晴天主方案 + 雨天备选」时间轴行程与预算估算。"
-                        ),
+                        "content": "信息已足够，请直接输出最终行程",
                     }
                 )
                 summary_round = self.max_iterations + 1
+                if on_round_start is not None:
+                    on_round_start(summary_round, summary_round)
+                await self._emit_event(
+                    on_event,
+                    {
+                        "type": "round_start",
+                        "round": summary_round,
+                        "max_rounds": summary_round,
+                    },
+                )
                 (
                     final_content,
                     _rc,

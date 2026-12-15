@@ -129,7 +129,7 @@ async def run_agent_test(user_query: str) -> int:
         llm_api_key=llm_key,
         llm_base_url=llm_base_url,
         llm_model=llm_model,
-        max_iterations=8,
+        max_iterations=3,
     )
 
     try:
