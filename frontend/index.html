@@ -263,6 +263,18 @@
       <aside id="leftColumn" class="left-col md:col-span-4 space-y-5 min-w-0">
         <!-- 1. 输入框 + 示例按钮卡片 -->
         <section class="bg-white rounded-2xl shadow-sm border border-slate-200/90 p-4 sm:p-5">
+          <!-- 当前会话的最初需求提示条（生成行程后固定显示，避免与示例或多轮修改意见混淆） -->
+          <div
+            id="originalQueryBanner"
+            class="hidden mb-3 rounded-xl bg-blue-50/80 border border-blue-200/80 px-3 py-2 text-xs text-slate-700"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-bold text-blue-800">📌 本次最初需求</span>
+              <span id="originalQueryRevTag" class="hidden text-[11px] text-blue-600 font-medium"></span>
+            </div>
+            <p id="originalQueryText" class="mt-0.5 text-slate-700 break-words leading-relaxed"></p>
+          </div>
+
           <label for="queryInput" class="block text-sm font-bold text-slate-800 mb-2">
             你的周末 / 亲子出行需求
           </label>
@@ -291,7 +303,7 @@
 
           <!-- 3 个可点击的示例需求按钮 -->
           <div class="mt-3.5 pt-3 border-t border-slate-100">
-            <p class="text-xs font-medium text-slate-400 mb-2">点击填入示例需求：</p>
+            <p id="exampleHintText" class="text-xs font-medium text-slate-400 mb-2">点击填入示例需求：</p>
             <div class="flex flex-col gap-1.5">
               <button
                 type="button"
@@ -498,6 +510,24 @@
 
             <!-- Markdown 实时逐字流式渲染正文容器 -->
             <article id="planContent" class="hidden markdown-body"></article>
+
+            <!-- 行程地点核验结果列表（由后端比对高德工具调用记录自动生成） -->
+            <div
+              id="placeVerificationBox"
+              class="hidden mt-6 pt-4 border-t border-slate-200/90"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                <div class="inline-flex items-center gap-2">
+                  <span class="text-xs sm:text-sm font-bold text-slate-800">📍 地点核验</span>
+                  <span
+                    id="placeVerificationCount"
+                    class="text-[11px] font-medium px-2 py-0.5 rounded-full bg-slate-100 text-slate-600"
+                  ></span>
+                </div>
+                <span class="text-[11px] text-slate-400">基于本次高德 MCP 工具查询记录自动核对</span>
+              </div>
+              <div id="placeVerificationList" class="flex flex-wrap gap-2"></div>
+            </div>
           </div>
 
           <!-- 多轮修改操作区（位于行程区域下方，生成行程后自动出现） -->
@@ -623,6 +653,10 @@
     };
 
     const queryInput = document.getElementById('queryInput');
+    const originalQueryBanner = document.getElementById('originalQueryBanner');
+    const originalQueryRevTag = document.getElementById('originalQueryRevTag');
+    const originalQueryText = document.getElementById('originalQueryText');
+    const exampleHintText = document.getElementById('exampleHintText');
     const planBtn = document.getElementById('planBtn');
     const planBtnIcon = document.getElementById('planBtnIcon');
     const planBtnSpinner = document.getElementById('planBtnSpinner');
@@ -659,6 +693,9 @@
     const planLoadingHint = document.getElementById('planLoadingHint');
     const planContent = document.getElementById('planContent');
     const planStatusTag = document.getElementById('planStatusTag');
+    const placeVerificationBox = document.getElementById('placeVerificationBox');
+    const placeVerificationCount = document.getElementById('placeVerificationCount');
+    const placeVerificationList = document.getElementById('placeVerificationList');
 
     const revisionPanel = document.getElementById('revisionPanel');
     const revisionBadge = document.getElementById('revisionBadge');
@@ -690,10 +727,12 @@
     // 多轮增量修改记忆状态：记住最初需求与当前最新一版完整行程
     let originalUserQuery = '';
     let latestPlanMarkdown = '';
+    let currentPlaceVerifications = [];
     let revisionCount = 0;
     let activeRunIsRevision = false;
     let backupPlanBeforeRun = '';
     let backupAmapUriBeforeRun = '';
+    let backupVerificationsBeforeRun = [];
     const cardMap = new Map();
 
     if (window.marked) {
@@ -773,12 +812,46 @@
       revisionErrorBanner.textContent = '';
     }
 
+    function syncOriginalQueryDisplay(latestRevQuery = '') {
+      if (!originalUserQuery) {
+        originalQueryText.textContent = '';
+        originalQueryRevTag.textContent = '';
+        originalQueryRevTag.classList.add('hidden');
+        originalQueryBanner.classList.add('hidden');
+        exampleHintText.textContent = '点击填入示例需求：';
+        return;
+      }
+
+      originalQueryText.textContent = originalUserQuery;
+      originalQueryBanner.classList.remove('hidden');
+      if (revisionCount > 0) {
+        const shortRev =
+          latestRevQuery && latestRevQuery.length > 14
+            ? `${latestRevQuery.slice(0, 14)}...`
+            : latestRevQuery;
+        originalQueryRevTag.textContent = shortRev
+          ? `已修改 ${revisionCount} 次（${shortRev}）`
+          : `已修改 ${revisionCount} 次`;
+        originalQueryRevTag.classList.remove('hidden');
+      } else {
+        originalQueryRevTag.textContent = '';
+        originalQueryRevTag.classList.add('hidden');
+      }
+
+      if (latestPlanMarkdown) {
+        exampleHintText.textContent = '已有行程（如需换示例请先点右下角「重新开始」）：';
+      } else {
+        exampleHintText.textContent = '点击填入示例需求：';
+      }
+    }
+
     function setPlanningState(active, mode = 'initial') {
       isPlanning = active;
       planBtn.disabled = active;
       queryInput.disabled = active;
+      const lockExamples = active || Boolean(latestPlanMarkdown);
       exampleTags.forEach((btn) => {
-        btn.disabled = active;
+        btn.disabled = lockExamples;
       });
       reviseBtn.disabled = active;
       restartBtn.disabled = active;
@@ -862,6 +935,7 @@
       planContent.classList.add('hidden');
       planContent.classList.remove('streaming-cursor');
       planContent.innerHTML = '';
+      clearPlaceVerifications();
       planLoading.classList.remove('hidden');
       planLoadingHint.textContent = isRevision
         ? '正在基于上一版底稿局部调整并核实新地点与路线...'
@@ -883,15 +957,22 @@
       renderFramePending = false;
       originalUserQuery = '';
       latestPlanMarkdown = '';
+      currentPlaceVerifications = [];
       revisionCount = 0;
       activeRunIsRevision = false;
       backupPlanBeforeRun = '';
       backupAmapUriBeforeRun = '';
+      backupVerificationsBeforeRun = [];
 
       queryInput.value = '';
       revisionInput.value = '';
       revisionBadge.textContent = '以上一版行程为底稿 · 只改点名部分';
       revisionPanel.classList.add('hidden');
+      syncOriginalQueryDisplay();
+      exampleTags.forEach((btn) => {
+        btn.disabled = false;
+      });
+      clearPlaceVerifications();
 
       statRound.textContent = '0';
       statTools.textContent = '0';
@@ -918,16 +999,105 @@
       queryInput.focus();
     }
 
+    function clearPlaceVerifications() {
+      placeVerificationList.textContent = '';
+      placeVerificationCount.textContent = '';
+      placeVerificationBox.classList.add('hidden');
+    }
+
+    function renderPlaceVerifications(items) {
+      clearPlaceVerifications();
+      if (!Array.isArray(items) || items.length === 0) {
+        currentPlaceVerifications = [];
+        return;
+      }
+
+      currentPlaceVerifications = items;
+      let verifiedTotal = 0;
+
+      items.forEach((item) => {
+        if (!item || typeof item.name !== 'string' || !item.name.trim()) return;
+        const isVerified = Boolean(item.verified);
+        if (isVerified) verifiedTotal += 1;
+
+        const chip = document.createElement('div');
+        chip.className = isVerified
+          ? 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-xs'
+          : 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-xs';
+
+        const nameSpan = document.createElement('span');
+        nameSpan.className = isVerified
+          ? 'font-medium text-slate-800'
+          : 'font-medium text-slate-700';
+        nameSpan.textContent = item.name.trim();
+
+        const statusSpan = document.createElement('span');
+        statusSpan.className = isVerified
+          ? 'font-semibold text-emerald-700'
+          : 'font-medium text-slate-500';
+        statusSpan.textContent = isVerified ? '✓ 已核实' : '估算/未核实';
+
+        chip.appendChild(nameSpan);
+        chip.appendChild(statusSpan);
+        placeVerificationList.appendChild(chip);
+      });
+
+      if (placeVerificationList.childElementCount > 0) {
+        placeVerificationCount.textContent = `已核实 ${verifiedTotal} / 共 ${placeVerificationList.childElementCount} 处`;
+        placeVerificationBox.classList.remove('hidden');
+      }
+    }
+
     function enhanceRenderedHtml(container) {
       // 为所有表格套上带边框横向滚动容器，超宽时可左右滑动
+      let attachedBudgetNote = false;
+      const fullText = container.textContent || '';
+      const alreadyHasBudgetPhrase = fullText.includes('费用为估算，仅供参考');
+
       container.querySelectorAll('table').forEach((table) => {
-        if (!table.parentElement || !table.parentElement.classList.contains('table-wrapper')) {
-          const wrapper = document.createElement('div');
+        let wrapper = table.parentElement;
+        if (!wrapper || !wrapper.classList.contains('table-wrapper')) {
+          wrapper = document.createElement('div');
           wrapper.className = 'table-wrapper custom-scrollbar';
           table.parentNode.insertBefore(wrapper, table);
           wrapper.appendChild(table);
         }
+
+        // 在预算表下方附上「费用为估算，仅供参考」提示
+        const headerRow = table.querySelector('tr');
+        const headerTxt = (headerRow ? headerRow.textContent : '') || '';
+        const tableTxt = table.textContent || '';
+        const isBudgetTable =
+          /费用|预算|金额|花费|开销|价格|人均/.test(headerTxt) ||
+          (/门票|餐饮|交通/.test(tableTxt) && /总计|合计/.test(tableTxt));
+
+        if (isBudgetTable && !alreadyHasBudgetPhrase) {
+          const nextEl = wrapper.nextElementSibling;
+          if (!nextEl || !nextEl.classList.contains('budget-estimate-note')) {
+            const note = document.createElement('p');
+            note.className = 'budget-estimate-note -mt-2 mb-4 text-xs text-slate-500';
+            note.textContent = '费用为估算，仅供参考';
+            wrapper.insertAdjacentElement('afterend', note);
+          }
+          attachedBudgetNote = true;
+        }
       });
+
+      // 若预算章节未使用表格排版，则在预算标题旁兜底附上说明
+      if (!attachedBudgetNote && !alreadyHasBudgetPhrase) {
+        container.querySelectorAll('h2, h3, h4').forEach((heading) => {
+          if (!attachedBudgetNote && /预算|费用汇总/.test(heading.textContent || '')) {
+            const nextEl = heading.nextElementSibling;
+            if (!nextEl || !nextEl.classList.contains('budget-estimate-note')) {
+              const note = document.createElement('p');
+              note.className = 'budget-estimate-note mt-1 mb-2 text-xs text-slate-500';
+              note.textContent = '费用为估算，仅供参考';
+              heading.insertAdjacentElement('afterend', note);
+            }
+            attachedBudgetNote = true;
+          }
+        });
+      }
 
       // 外部 http(s) 链接新标签页打开
       container.querySelectorAll('a').forEach((link) => {
@@ -1709,18 +1879,25 @@
           }
 
           if (activeRunIsRevision) {
+            const submittedRevText = revisionInput.value.trim();
             revisionCount += 1;
             revisionInput.value = '';
+            if (originalUserQuery) {
+              queryInput.value = originalUserQuery;
+            }
+            syncOriginalQueryDisplay(submittedRevText);
             revisionBadge.textContent = `已完成 ${revisionCount} 次修改 · 可继续微调`;
             planStatusTag.textContent = `✓ 第 ${revisionCount} 次修改完成 · 总耗时 ${Number(
               evt.total_duration_sec ?? 0
             ).toFixed(1)} 秒`;
           } else {
+            syncOriginalQueryDisplay();
             revisionBadge.textContent = '以上一版行程为底稿 · 只改点名部分';
             planStatusTag.textContent = `✓ 规划完成 · 总耗时 ${Number(evt.total_duration_sec ?? 0).toFixed(1)} 秒`;
           }
 
           appendTimelineTimingSummary(evt);
+          renderPlaceVerifications(evt.place_verifications || []);
           extractAndRenderAmapQR(
             streamingMarkdown,
             evt.amap_uri || (activeRunIsRevision ? backupAmapUriBeforeRun : '')
@@ -1738,6 +1915,7 @@
             streamingMarkdown = backupPlanBeforeRun;
             latestPlanMarkdown = backupPlanBeforeRun;
             scheduleStreamRender(true);
+            renderPlaceVerifications(backupVerificationsBeforeRun);
             revisionPanel.classList.remove('hidden');
           } else if (!streamingMarkdown) {
             planEmpty.classList.remove('hidden');
@@ -1754,9 +1932,13 @@
       activeRunIsRevision = Boolean(isRevision);
       backupPlanBeforeRun = activeRunIsRevision ? latestPlanMarkdown : '';
       backupAmapUriBeforeRun = activeRunIsRevision ? currentAmapUri : '';
+      backupVerificationsBeforeRun = activeRunIsRevision ? [...currentPlaceVerifications] : [];
 
       const requestBody = { query };
       if (activeRunIsRevision && latestPlanMarkdown) {
+        if (originalUserQuery) {
+          queryInput.value = originalUserQuery;
+        }
         requestBody.previous_plan = latestPlanMarkdown.slice(0, MAX_PREVIOUS_PLAN_CHARS);
         if (originalUserQuery) {
           requestBody.original_query = originalUserQuery.slice(0, MAX_QUERY_CHARS);
@@ -1767,6 +1949,7 @@
         revisionCount = 0;
         revisionInput.value = '';
       }
+      syncOriginalQueryDisplay();
 
       resetWorkspace(activeRunIsRevision);
       setPlanningState(true, activeRunIsRevision ? 'revision' : 'initial');
@@ -1847,6 +2030,7 @@
           streamingMarkdown = backupPlanBeforeRun;
           latestPlanMarkdown = backupPlanBeforeRun;
           scheduleStreamRender(true);
+          renderPlaceVerifications(backupVerificationsBeforeRun);
           revisionPanel.classList.remove('hidden');
         } else if (!streamingMarkdown) {
           planEmpty.classList.remove('hidden');
@@ -1906,7 +2090,8 @@
 
     exampleTags.forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (isPlanning) return;
+        // 已有生成好的行程时禁止示例标签覆盖左侧输入框，避免出现输入框文字与当前行程不一致
+        if (isPlanning || latestPlanMarkdown) return;
         const sampleQuery = btn.getAttribute('data-query') || '';
         queryInput.value = sampleQuery;
         hideError();

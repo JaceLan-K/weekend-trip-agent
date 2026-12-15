@@ -482,13 +482,19 @@ async def plan_trip_stream(
                 if event is None:
                     break
                 if event.get("type") == "final":
+                    pv_list = event.get("place_verifications") or []
+                    pv_ok = sum(
+                        1 for item in pv_list if isinstance(item, dict) and item.get("verified")
+                    )
                     uvicorn_logger.info(
-                        "行程规划完成 | 总耗时: %.2fs | 模型轮数: %s 轮 | 工具调用: %s 次 | 模型思考/生成总耗时: %.2fs | 工具总耗时: %.2fs",
+                        "行程规划完成 | 总耗时: %.2fs | 模型轮数: %s 轮 | 工具调用: %s 次 | 模型思考/生成总耗时: %.2fs | 工具总耗时: %.2fs | 地点核验: %d/%d 已核实",
                         float(event.get("total_duration_sec") or 0.0),
                         event.get("rounds_used"),
                         event.get("total_tool_calls"),
                         float(event.get("llm_duration_sec") or 0.0),
                         float(event.get("tool_duration_sec") or 0.0),
+                        pv_ok,
+                        len(pv_list),
                     )
                 yield _format_sse_event(event)
         finally:

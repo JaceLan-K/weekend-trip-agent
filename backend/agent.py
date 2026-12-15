@@ -228,6 +228,386 @@ AMAP_MD_LINK_PATTERN = re.compile(
 AMAP_CODE_URI_PATTERN = re.compile(r"`\s*amapuri://[^`]*`", re.IGNORECASE)
 AMAP_ANGLE_URI_PATTERN = re.compile(r"<\s*amapuri://[^>]*>", re.IGNORECASE)
 
+# ================= 行程地点程序化核验辅助常量与函数 =================
+_PAREN_CONTENT_RE = re.compile(r"（[^）]*）|\([^)]*\)|【[^】]*】|\[[^\]]*\]")
+_CLEAN_PUNCT_RE = re.compile(
+    r"[\s·•\-—_/／、:：,，.。;；!！?？|｜\"'“”‘’`~@#￥%…&*+=<>《》「」『』]+"
+)
+_LEADING_EMOJI_OR_DECOR_RE = re.compile(r"^[^\u4e00-\u9fa5A-Za-z0-9]+")
+_GATE_SUFFIX_RE = re.compile(
+    r"(?:东南门|东北门|西南门|西北门|东宫门|南大门|北大门|东门|西门|南门|北门|正门|景区入口|入口|游客中心)$"
+)
+_CITY_PREFIX_RE = re.compile(
+    r"^(?:北京市|北京|杭州市|杭州|浙江省|上海市|上海|广州市|广州|广东省|深圳市|深圳|成都市|成都|南京市|南京|武汉市|武汉|西安市|西安|重庆市|重庆|苏州市|苏州|天津市|天津)"
+)
+_SCENIC_TAIL_RE = re.compile(r"(?:国家森林公园|风景名胜区|旅游风景区|风景区|旅游区|景区)$")
+_PURE_ADMIN_RE = re.compile(r"^[\u4e00-\u9fa5]{1,4}(?:省|市|区|县)$")
+
+_PLACE_CLAUSE_SPLIT_RE = re.compile(
+    r"[，。；：！？、,.;:!?\s|｜/／+＋()（）【】\[\]「」『』《》“”\"'*#—\-]+"
+    r"|(?:或者去|或者到|或是去|也可以去|也可去|还可以去|还可去|顺便去|顺便逛|顺道去|顺路去|顺路逛"
+    r"|带孩子去|带娃去|前往|抵达|到达|游览|参观|打卡|途经|经过|离开|返回|位于|靠近|毗邻"
+    r"|改去|换去|换成|换为|换到|推荐去|建议去|可去|再去|先去|后去|或者|或是|以及"
+    r"|驾车|打车|自驾|步行|骑行|乘车|坐地铁|乘坐|换乘|相距|距离|集合出发|出发)"
+)
+_LEADING_PREP_TIME_RE = re.compile(
+    r"^(?:第一站|第二站|第三站|第四站|第五站|晴天主方案|雨天备选方案|主方案|备选方案|备选"
+    r"|如果下雨|若下雨|如遇下雨|遇雨|下雨天|雨天|晴天"
+    r"|上午|中午|下午|傍晚|晚上|早晨|早上|全天|夜间|随后|接着|然后|之后|首先|最后"
+    r"|也可以|还可以|也可|还可|不妨|选择|推荐|改为|改到|前往|游览|参观|再|先|后|从|由|在|去|到|至|往|逛)+"
+)
+_VENUE_SUFFIX_EXTRACT_RE = re.compile(
+    r"^([\u4e00-\u9fa5A-Za-z0-9]{2,14}?"
+    r"(?:国家森林公园|国家湿地公园|国家考古遗址公园|国家地质公园|森林公园|湿地公园|遗址公园|地质公园|郊野公园"
+    r"|野生动物世界|野生动物园|动物园|植物园|极地海洋公园|海洋馆|水族馆"
+    r"|自然博物院|自然博物馆|科技馆|博物院|博物馆|美术馆|天文馆|纪念馆|展览馆|文化馆|图书馆|少年宫"
+    r"|主题乐园|儿童乐园|游乐园|风景名胜区|风景区|旅游度假区|度假区"
+    r"|历史文化街区|历史街区|古镇|古城|公园|书院|大剧院|音乐厅|寺|庙|塔|阁))"
+)
+_NON_ATTRACTION_ADDRESS_RE = re.compile(
+    r"(?:广场|地铁站|高铁站|火车站|汽车站|客运站|公交站|东站|西站|南站|北站|机场|停车场|大厦|写字楼)$"
+    r"|(?:路|街|大道|巷|弄|胡同|广场)\s*\d+\s*号"
+    r"|\d+\s*号(?:楼|院|馆)?$"
+    r"|^\d+\s*(?:小时|分钟|天|日|米|公里|元|岁|人)"
+)
+_METADATA_SUBLINE_RE = re.compile(
+    r"^[-*•]?\s*\*{0,2}(?:交通方式|交通指南|交通|地址|场馆地址|详细地址|位置|游玩亮点|场馆亮点|核心亮点|亮点"
+    r"|费用估算|单项费用|门票费用|费用|门票|穿搭建议|穿搭|带娃贴士|带娃|装备|补给|出行贴士|温馨提示|贴士|注意事项|注意|开放时间|营业时间)\*{0,2}\s*[：:]"
+)
+_NON_PROPER_CLAUSE_WORDS_RE = re.compile(
+    r"(?:的|了|着|过|是|有|和|与|或|及|等|很|更|最|非常|适合|可以|能够|需要|建议|推荐"
+    r"|附近|周边|旁边|对面|室内|室外|免费|收费|预约|备选|晴天|雨天|方案|预算|费用|门票"
+    r"|午餐|晚餐|早餐|简餐|用餐|吃饭|休息|返程|回程|集合|出发|自由活动|分钟|小时|公里|路线|时间轴|专属)"
+)
+
+GENERIC_PLACE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "动物园",
+        "植物园",
+        "海洋馆",
+        "水族馆",
+        "科技馆",
+        "博物馆",
+        "博物院",
+        "美术馆",
+        "天文馆",
+        "纪念馆",
+        "展览馆",
+        "文化馆",
+        "图书馆",
+        "少年宫",
+        "游乐园",
+        "儿童乐园",
+        "儿童博物馆",
+        "室内游乐场",
+        "主题乐园",
+        "森林公园",
+        "湿地公园",
+        "郊野公园",
+        "公园",
+        "风景区",
+        "风景名胜区",
+        "景区",
+        "度假区",
+        "古镇",
+        "古城",
+        "老街",
+        "历史街区",
+        "步行街",
+        "商业街",
+        "广场",
+        "地铁站",
+        "火车站",
+        "高铁站",
+        "大剧院",
+        "音乐厅",
+        "停车场",
+        "地下停车场",
+        "市中心",
+        "出发地",
+        "目的地",
+    }
+)
+
+
+def normalize_place_name(name: str) -> str:
+    """规范化地点名称：去除首尾装饰符、括号内补充说明、全部空白及常见连接标点。"""
+    if not name:
+        return ""
+    cleaned = _LEADING_EMOJI_OR_DECOR_RE.sub("", str(name).strip())
+    cleaned = _PAREN_CONTENT_RE.sub("", cleaned)
+    cleaned = _CLEAN_PUNCT_RE.sub("", cleaned)
+    return cleaned.lower().strip()
+
+
+def _clean_display_place_name(name: str) -> str:
+    """清理用于前端展示的地点名称（去掉首尾装饰与括号中的地址/时间附注，保留可读全称）。"""
+    if not name:
+        return ""
+    s = _LEADING_EMOJI_OR_DECOR_RE.sub("", str(name).strip())
+    s = _PAREN_CONTENT_RE.sub("", s).strip()
+    s = re.sub(r"[\s*#`｜|：:]+$", "", s).strip()
+    s = _GATE_SUFFIX_RE.sub("", s).strip() if len(s) >= 5 else s
+    return s
+
+
+def _build_place_match_variants(raw_name: str, city_hint: str = "") -> set[str]:
+    """为单个地点生成规范化等价匹配集合（处理括号、城市前缀、景区门区后缀差异）。"""
+    base = normalize_place_name(raw_name)
+    if len(base) < 2:
+        return set()
+
+    variants: set[str] = {base}
+    # 1) 去除门区后缀（如“香山公园东门” -> “香山公园”）
+    no_gate = _GATE_SUFFIX_RE.sub("", base)
+    if len(no_gate) >= 2:
+        variants.add(no_gate)
+
+    # 2) 去除城市前缀（如“北京西山国家森林公园” <-> “西山国家森林公园”）
+    seed_snapshot = list(variants)
+    clean_city = normalize_place_name(city_hint).rstrip("市")
+    for item in seed_snapshot:
+        stripped = _CITY_PREFIX_RE.sub("", item)
+        if len(stripped) >= 2:
+            variants.add(stripped)
+        if clean_city and len(clean_city) >= 2:
+            for pfx in (f"{clean_city}市", clean_city):
+                if item.startswith(pfx) and len(item) - len(pfx) >= 2:
+                    variants.add(item[len(pfx) :])
+
+    # 3) 去除“风景名胜区/风景区/景区”通用尾巴（如“杭州西湖风景名胜区” <-> “西湖”）
+    for item in list(variants):
+        short_scenic = _SCENIC_TAIL_RE.sub("", item)
+        if len(short_scenic) >= 2:
+            variants.add(short_scenic)
+
+    return {v for v in variants if len(v) >= 2}
+
+
+def is_place_verified_by_amap(
+    candidate_name: str,
+    verified_amap_names: set[str],
+    city_hint: str = "",
+) -> bool:
+    """由后端程序比对某个行程地点是否命中本次高德 MCP 工具返回的真实地点集合。"""
+    cand_vars = _build_place_match_variants(candidate_name, city_hint)
+    if not cand_vars:
+        return False
+
+    cand_has_parking = "停车场" in candidate_name
+    for raw_v in verified_amap_names:
+        if not raw_v:
+            continue
+        if "停车场" in raw_v and not cand_has_parking:
+            continue
+        v_vars = _build_place_match_variants(raw_v, city_hint)
+        if not v_vars:
+            continue
+        if cand_vars & v_vars:
+            return True
+        # 针对 ≥4 字的专有场馆名允许安全前缀对齐（如“浙江自然博物院”匹配“浙江自然博物院杭州馆”）
+        for c_item in cand_vars:
+            if len(c_item) < 4:
+                continue
+            for v_item in v_vars:
+                if len(v_item) < 4:
+                    continue
+                if v_item.startswith(c_item) or c_item.startswith(v_item):
+                    return True
+    return False
+
+
+def build_place_verifications(
+    answer_markdown: str,
+    verified_amap_names: set[str],
+    personal_map_stations: list[str] | None = None,
+    detail_queried_places: set[str] | None = None,
+    city_hint: str = "",
+) -> list[dict[str, Any]]:
+    """只提取行程中真正安排前往的景点，并与本次高德查询记录比对生成核验列表。
+
+    提取来源严格限定为：
+    1. `maps_schema_personal_map` 传入的路线站点；
+    2. `maps_search_detail` 实际查询过详情且出现在行程正文（已剥离括号地址）中的景点；
+    3. 行程时间轴标题/列表/主安排句中明确安排的景点（剥离括号地址说明并排除广场/道路/车站等非景点地名）。
+    绝不使用 `maps_text_search` 返回的 20 条泛搜列表反向扫描正文。
+    """
+    if not answer_markdown and not personal_map_stations and not detail_queried_places:
+        return []
+
+    clean_city_bare = normalize_place_name(city_hint).rstrip("市")
+    excluded_norms: set[str] = {normalize_place_name(w) for w in GENERIC_PLACE_STOPWORDS}
+    if clean_city_bare:
+        excluded_norms.update({clean_city_bare, f"{clean_city_bare}市"})
+    for c_name in ("北京", "杭州", "上海", "广州", "深圳", "成都", "南京", "武汉", "西安", "重庆", "苏州", "天津"):
+        excluded_norms.update({c_name, f"{c_name}市"})
+
+    # 预先剥离全文括号中的地址附注（如“（西湖文化广场6号）”），避免括号内地址被当作游玩景点提取
+    answer_without_parens = _PAREN_CONTENT_RE.sub(" ", answer_markdown or "")
+    # raw_candidates 保存 (在正文首次出现位置, 展示名)
+    raw_candidates: list[tuple[int, str]] = []
+
+    def _locate_pos(disp: str) -> int:
+        if not answer_without_parens:
+            return 999999
+        idx = answer_without_parens.find(disp)
+        if idx != -1:
+            return idx
+        short_no_city = _CITY_PREFIX_RE.sub("", disp)
+        if len(short_no_city) >= 2:
+            idx2 = answer_without_parens.find(short_no_city)
+            if idx2 != -1:
+                return idx2
+        return 999999
+
+    def _is_valid_place_candidate(disp: str) -> bool:
+        if not disp or len(disp) < 2 or len(disp) > 22:
+            return False
+        norm = normalize_place_name(disp)
+        if len(norm) < 2 or norm in excluded_norms:
+            return False
+        if _PURE_ADMIN_RE.match(norm):
+            return False
+        if _NON_ATTRACTION_ADDRESS_RE.search(disp):
+            return False
+        if re.fullmatch(r"[0-9a-zA-Z.\-:]+", norm):
+            return False
+        return True
+
+    # 1) 来源 A：本次 maps_schema_personal_map 传入的路线站点
+    for idx_m, st_name in enumerate(personal_map_stations or []):
+        disp = _clean_display_place_name(st_name)
+        if _is_valid_place_candidate(disp):
+            pos = _locate_pos(disp)
+            raw_candidates.append((pos if pos < 999999 else 800000 + idx_m, disp))
+
+    # 2) 来源 B：本次 maps_search_detail 实际查询过详情、且在去括号后的最终行程正文中出现的景点
+    if answer_without_parens and detail_queried_places:
+        for d_raw in sorted(detail_queried_places, key=len, reverse=True):
+            disp = _clean_display_place_name(d_raw)
+            if not _is_valid_place_candidate(disp):
+                continue
+            if disp in answer_without_parens:
+                raw_candidates.append((answer_without_parens.find(disp), disp))
+                continue
+            stripped_city_disp = _CITY_PREFIX_RE.sub("", disp)
+            if (
+                len(stripped_city_disp) >= 3
+                and _is_valid_place_candidate(stripped_city_disp)
+                and stripped_city_disp in answer_without_parens
+            ):
+                raw_candidates.append(
+                    (answer_without_parens.find(stripped_city_disp), stripped_city_disp)
+                )
+
+    # 3) 来源 C：从去掉括号地址后的行程时间轴中抽取明确安排的景点（以便将未经高德查询的景点标为 verified=False）
+    if answer_markdown:
+        in_budget_or_map_tail = False
+        for raw_line in answer_markdown.splitlines():
+            stripped_raw = raw_line.strip()
+            if not stripped_raw:
+                continue
+            if re.match(r"^#{1,4}\s*.*(?:预算汇总|专属行程地图提示|高德专属)", stripped_raw):
+                in_budget_or_map_tail = True
+                continue
+            if re.match(r"^#{1,3}\s+", stripped_raw) and not re.search(
+                r"预算|地图提示", stripped_raw
+            ):
+                in_budget_or_map_tail = False
+            if in_budget_or_map_tail:
+                continue
+            # 跳过地址、交通方式、亮点补充、穿搭贴士、门票说明等非排期子行
+            if _METADATA_SUBLINE_RE.match(stripped_raw):
+                continue
+
+            # 先剥离本行所有括号补充（如“（西湖文化广场6号）”、“（09:30—12:00）”）再提取景点
+            stripped_line = _PAREN_CONTENT_RE.sub(" ", stripped_raw).strip()
+            if not stripped_line:
+                continue
+
+            # C1: 显式站点标题，如 "### 第一站：杭州动物园"
+            station_hdr = re.match(
+                r"^#{2,4}\s*(?:第[一二三四五六1-6]站|上午|下午|傍晚|晚上)[：:\s]+([^\n|｜—\-]{2,18})",
+                stripped_line,
+            )
+            if station_hdr:
+                cand_h = _clean_display_place_name(station_hdr.group(1))
+                cand_h = _LEADING_PREP_TIME_RE.sub("", cand_h).strip()
+                if (
+                    _is_valid_place_candidate(cand_h)
+                    and not _NON_PROPER_CLAUSE_WORDS_RE.search(cand_h)
+                ):
+                    raw_candidates.append((_locate_pos(cand_h), cand_h))
+
+            # C1b: 显式加粗时间轴列表项，如 "- **14:00 - 16:30｜断桥残雪**：漫步赏景"
+            bullet_slot = re.match(
+                r"^[-*•]\s*\*{2}(?:\d{1,2}:\d{2}(?:\s*[-~—至]\s*\d{1,2}:\d{2})?|上午|下午|傍晚|晚上)\s*[|｜：:]\s*([^*（(【\n]{2,16})\*{2}",
+                stripped_line,
+            )
+            if bullet_slot:
+                cand_b = _clean_display_place_name(bullet_slot.group(1))
+                cand_b = _LEADING_PREP_TIME_RE.sub("", cand_b).strip()
+                if (
+                    _is_valid_place_candidate(cand_b)
+                    and not _NON_PROPER_CLAUSE_WORDS_RE.search(cand_b)
+                ):
+                    raw_candidates.append((_locate_pos(cand_b), cand_b))
+
+            # C2: 按短语切分后匹配明确景点后缀（已排除广场、地铁站、火车站等非景点词）
+            for chunk in _PLACE_CLAUSE_SPLIT_RE.split(stripped_line):
+                token = chunk.strip()
+                if len(token) < 3:
+                    continue
+                token = _LEADING_PREP_TIME_RE.sub("", token).strip()
+                if len(token) < 3:
+                    continue
+                m_venue = _VENUE_SUFFIX_EXTRACT_RE.match(token)
+                if not m_venue:
+                    continue
+                venue_name = _clean_display_place_name(m_venue.group(1))
+                venue_name = _LEADING_PREP_TIME_RE.sub("", venue_name).strip()
+                if (
+                    _is_valid_place_candidate(venue_name)
+                    and not _NON_PROPER_CLAUSE_WORDS_RE.search(venue_name)
+                ):
+                    raw_candidates.append((_locate_pos(venue_name), venue_name))
+
+    # 4) 按行程正文出现顺序排序并去重（合并同一地点的门区/城市前缀变体）
+    raw_candidates.sort(key=lambda item: item[0])
+    results: list[dict[str, Any]] = []
+    seen_variant_Pool: set[str] = set()
+
+    for _pos, disp_name in raw_candidates:
+        c_vars = _build_place_match_variants(disp_name, city_hint)
+        if not c_vars:
+            continue
+        # 若与已收录地点存在等价规范名，或与已收录 ≥4 字专有名构成包含前缀，则视为同一地点不重复展示
+        is_dup = bool(c_vars & seen_variant_Pool)
+        if not is_dup:
+            norm_disp = normalize_place_name(disp_name)
+            if len(norm_disp) >= 4:
+                for existing_v in seen_variant_Pool:
+                    if len(existing_v) >= 4 and (
+                        norm_disp.startswith(existing_v) or existing_v.startswith(norm_disp)
+                    ):
+                        is_dup = True
+                        break
+        if is_dup:
+            continue
+
+        seen_variant_Pool.update(c_vars)
+        verified_flag = is_place_verified_by_amap(
+            disp_name, verified_amap_names, city_hint=city_hint
+        )
+        results.append(
+            {
+                "name": disp_name,
+                "verified": verified_flag,
+            }
+        )
+
+    return results
+
 WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
 
@@ -303,7 +683,8 @@ DEFAULT_SYSTEM_PROMPT = """你是一位高效的「周末与亲子出行空间�
 3. **🌧️ 雨天备选方案（时间轴行程）**：按时间段给出室内轻松替代路线，注明【交通方式 + 耗时】、【场馆亮点】、【费用估算】；
 4. **💰 预算汇总估算**：用 **1 张简洁的 Markdown 表格**对比列出晴天/雨天的交通、门票、餐饮及总计金额；
 5. **🗺️ 高德专属行程地图提示（严禁输出 amapuri:// 原始链接）**：
-   - **在最终输出的 Markdown 正文中，绝对不要写出任何 `amapuri://` 开头的链接、超链接或代码块**！只需用一句中文提示“可查看上方交互地图，或扫描页面左侧二维码用手机高德地图 App 一键打开专属行程路线”即可。
+   - **在最终输出的 Markdown 正文中，绝对不要写出任何 `amapuri://` 开头的链接、超链接或代码块**！只需用一句中文提示“可查看上方交互地图，或扫描页面左侧二维码用手机高德地图 App 一键打开专属行程路线”即可；
+   - **严禁自行标注核验标签**：请勿在行程正文的景点名称旁自行书写“已核实”或“未核实”字样（地点核验结果统一由后端程序根据高德工具记录自动生成）。
 """
 
 REVISION_RULES_PROMPT_BLOCK = """
@@ -1237,6 +1618,129 @@ class TripAgent:
             raise
 
     @staticmethod
+    def _extract_verified_places_from_tool(
+        tool_name: str,
+        parsed_args: dict[str, Any],
+        mcp_result: dict[str, Any],
+    ) -> tuple[set[str], set[str], set[str], list[tuple[str, str]]]:
+        """从单次成功的高德 MCP 工具调用结果中提取真实返回的地点名称、POI ID、详情查询地点与专属地图站点。"""
+        verified_names: set[str] = set()
+        verified_poi_ids: set[str] = set()
+        detail_queried_names: set[str] = set()
+        personal_map_items: list[tuple[str, str]] = []
+
+        if mcp_result.get("is_error"):
+            return (
+                verified_names,
+                verified_poi_ids,
+                detail_queried_names,
+                personal_map_items,
+            )
+
+        data = mcp_result.get("data")
+        if data is None:
+            raw_txt = str(mcp_result.get("text") or "").strip()
+            if raw_txt.startswith("{"):
+                try:
+                    data = json.loads(raw_txt)
+                except Exception:
+                    data = None
+
+        if isinstance(data, dict):
+            # 1) maps_text_search / maps_around_search 返回的 pois 列表（仅用于判断 verified 真假，不用于反向捞正文候选）
+            pois = data.get("pois")
+            if isinstance(pois, list):
+                for p in pois:
+                    if not isinstance(p, dict):
+                        continue
+                    p_name = str(p.get("name") or "").strip()
+                    p_id = str(p.get("id") or "").strip()
+                    if p_name:
+                        verified_names.add(p_name)
+                    if p_id:
+                        verified_poi_ids.add(p_id)
+
+            # 2) maps_search_detail 实际查询过详情的单点
+            if data.get("name") and (
+                tool_name == "maps_search_detail"
+                or data.get("location")
+                or data.get("id")
+            ):
+                d_name = str(data.get("name") or "").strip()
+                d_id = str(data.get("id") or parsed_args.get("id") or "").strip()
+                if d_name:
+                    verified_names.add(d_name)
+                    if tool_name == "maps_search_detail":
+                        detail_queried_names.add(d_name)
+                if d_id:
+                    verified_poi_ids.add(d_id)
+
+            # 3) maps_geo 地理编码成功返回坐标时，记录所核实的地址名
+            geo_list = data.get("results") or data.get("geocodes")
+            if (
+                isinstance(geo_list, list)
+                and geo_list
+                and isinstance(geo_list[0], dict)
+                and geo_list[0].get("location")
+            ):
+                queried_addr = str(parsed_args.get("address") or "").strip()
+                if queried_addr:
+                    verified_names.add(queried_addr)
+                for g_item in geo_list[:2]:
+                    if isinstance(g_item, dict):
+                        for key in ("building", "neighborhood"):
+                            val = g_item.get(key)
+                            if isinstance(val, str) and val.strip():
+                                verified_names.add(val.strip())
+
+            # 4) maps_regeocode 逆地理编码返回的周边 POI / AOI
+            regeo = (
+                data.get("regeocode")
+                if isinstance(data.get("regeocode"), dict)
+                else data
+            )
+            for list_key in ("pois", "aois"):
+                sub_list = regeo.get(list_key)
+                if isinstance(sub_list, list):
+                    for item in sub_list:
+                        if isinstance(item, dict) and item.get("name"):
+                            verified_names.add(str(item["name"]).strip())
+
+        # 5) maps_schema_personal_map 传入的路线站点列表（记录站点名称及关联 poiId）
+        if tool_name == "maps_schema_personal_map" and isinstance(parsed_args, dict):
+            raw_lines = parsed_args.get("lineList")
+            if not isinstance(raw_lines, list) or not raw_lines:
+                fb_pts = parsed_args.get("pointInfoList") or parsed_args.get("points")
+                raw_lines = (
+                    [{"pointInfoList": fb_pts}] if isinstance(fb_pts, list) else []
+                )
+            for line_obj in raw_lines:
+                if not isinstance(line_obj, dict):
+                    continue
+                pts = (
+                    line_obj.get("pointInfoList")
+                    or line_obj.get("points")
+                    or line_obj.get("pointList")
+                    or []
+                )
+                if not isinstance(pts, list):
+                    continue
+                for pt in pts:
+                    if not isinstance(pt, dict):
+                        continue
+                    pt_name = str(pt.get("name") or "").strip()
+                    pt_id = str(pt.get("poiId") or pt.get("id") or "").strip()
+                    if pt_name:
+                        personal_map_items.append((pt_name, pt_id))
+
+        return (
+            verified_names,
+            verified_poi_ids,
+            detail_queried_names,
+            personal_map_items,
+        )
+
+    @staticmethod
     def _compact_data_for_llm(tool_name: str, data: Any) -> str | None:
         """精简高德返回结果中的超长坐标串（polyline）与冗余列表，保留核心空间字段以加速大模型推理。"""
         if not isinstance(data, dict):
@@ -1374,6 +1878,11 @@ class TripAgent:
             if is_error:
                 tool_feedback = f"工具 `{tool_name}` 返回错误：{tool_feedback}"
 
+            v_names, v_poi_ids, d_names, p_map_items = (
+                self._extract_verified_places_from_tool(
+                    tool_name, parsed_args, mcp_result
+                )
+            )
             summary = self._summarize_tool_result(tool_name, mcp_result)
             trace_item = {
                 "step": step_index,
@@ -1385,6 +1894,7 @@ class TripAgent:
                 "summary": summary,
                 "duration_ms": round(duration_sec * 1000, 1),
                 "duration_sec": round(duration_sec, 2),
+                "_verification_meta": (v_names, v_poi_ids, d_names, p_map_items),
             }
             return tool_feedback, trace_item
 
@@ -1457,6 +1967,10 @@ class TripAgent:
         latest_tool_amap_uri: str | None = None
         latest_map_data: dict[str, Any] | None = None
         detected_city: str = ""
+        verified_amap_names: set[str] = set()
+        verified_poi_ids: set[str] = set()
+        detail_queried_places: set[str] = set()
+        latest_personal_map_items: list[tuple[str, str]] = []
 
         try:
             async with self._ensure_ready_session():
@@ -1527,6 +2041,11 @@ class TripAgent:
                             llm_duration_total=llm_duration_total,
                             tool_duration_total=tool_duration_total,
                             fallback_amap_uri=latest_tool_amap_uri,
+                            verified_amap_names=verified_amap_names,
+                            verified_poi_ids=verified_poi_ids,
+                            detail_queried_places=detail_queried_places,
+                            personal_map_items=latest_personal_map_items,
+                            city_hint=detected_city,
                             on_event=on_event,
                         )
 
@@ -1571,7 +2090,7 @@ class TripAgent:
                         assigned_step: int,
                         tc_obj: _StreamedToolCall,
                     ) -> tuple[str, dict[str, Any]]:
-                        nonlocal latest_tool_amap_uri, latest_map_data, detected_city
+                        nonlocal latest_tool_amap_uri, latest_map_data, detected_city, latest_personal_map_items
                         t_name = tc_obj.name
                         raw_args = tc_obj.arguments or "{}"
                         preview_args = self._parse_arguments_preview(raw_args)
@@ -1602,6 +2121,15 @@ class TripAgent:
                                 tool_name=t_name,
                                 raw_arguments=raw_args,
                             )
+
+                        v_meta = t_item.pop("_verification_meta", None)
+                        if v_meta is not None:
+                            v_names_sub, v_ids_sub, d_names_sub, p_map_sub = v_meta
+                            verified_amap_names.update(v_names_sub)
+                            verified_poi_ids.update(v_ids_sub)
+                            detail_queried_places.update(d_names_sub)
+                            if p_map_sub:
+                                latest_personal_map_items = p_map_sub
 
                         if not t_item["is_error"]:
                             extracted_uri = self._extract_amap_uri(feedback)
@@ -1775,6 +2303,11 @@ class TripAgent:
                     llm_duration_total=llm_duration_total,
                     tool_duration_total=tool_duration_total,
                     fallback_amap_uri=latest_tool_amap_uri,
+                    verified_amap_names=verified_amap_names,
+                    verified_poi_ids=verified_poi_ids,
+                    detail_queried_places=detail_queried_places,
+                    personal_map_items=latest_personal_map_items,
+                    city_hint=detected_city,
                     on_event=on_event,
                 )
 
@@ -1809,26 +2342,51 @@ class TripAgent:
         llm_duration_total: float,
         tool_duration_total: float,
         fallback_amap_uri: str | None,
-        on_event: EventCallback | None,
+        verified_amap_names: set[str] | None = None,
+        verified_poi_ids: set[str] | None = None,
+        detail_queried_places: set[str] | None = None,
+        personal_map_items: list[tuple[str, str]] | None = None,
+        city_hint: str = "",
+        on_event: EventCallback | None = None,
     ) -> dict[str, Any]:
-        """整理最终输出、过滤正文中的 amapuri:// 原始链接、打印耗时统计日志，并发送 `final` 事件。"""
+        """整理最终输出、程序化计算地点高德核验状态、过滤正文 amapuri:// 链接并发送 `final` 事件。"""
         raw_sanitized = self._sanitize_secrets(final_answer)
         # 先提取专属地图链接供二维码卡片使用，再从正文中彻底移除所有 amapuri:// 原始链接
         amap_uri = fallback_amap_uri or self._extract_amap_uri(raw_sanitized)
         cleaned_answer = self._strip_amap_uris(raw_sanitized).strip()
 
+        # 若专属地图站点所绑定的 poiId 已在本次高德查询返回结果中出现，将该站点名纳入本次已核实集合
+        effective_verified_names: set[str] = set(verified_amap_names or set())
+        known_poi_ids: set[str] = set(verified_poi_ids or set())
+        map_station_names: list[str] = []
+        for st_name, st_poi_id in personal_map_items or []:
+            map_station_names.append(st_name)
+            if st_poi_id and st_poi_id in known_poi_ids:
+                effective_verified_names.add(st_name)
+
+        place_verifications = build_place_verifications(
+            answer_markdown=cleaned_answer,
+            verified_amap_names=effective_verified_names,
+            personal_map_stations=map_station_names,
+            detail_queried_places=detail_queried_places,
+            city_hint=city_hint,
+        )
+
         total_sec = round(time.perf_counter() - overall_start, 2)
         llm_sec = round(llm_duration_total, 2)
         tool_sec = round(tool_duration_total, 2)
         tool_count = len(trace)
+        verified_cnt = sum(1 for p in place_verifications if p.get("verified"))
 
         logger.info(
-            "规划完成 | 总耗时: %.2fs | 模型轮数: %d 轮 | 工具调用: %d 次 | 模型思考/生成耗时: %.2fs | 工具总耗时: %.2fs | LLM_THINKING=%s",
+            "规划完成 | 总耗时: %.2fs | 模型轮数: %d 轮 | 工具调用: %d 次 | 模型思考/生成耗时: %.2fs | 工具总耗时: %.2fs | 地点核验: %d/%d 已核实 | LLM_THINKING=%s",
             total_sec,
             rounds_used,
             tool_count,
             llm_sec,
             tool_sec,
+            verified_cnt,
+            len(place_verifications),
             self.thinking_mode,
         )
 
@@ -1842,6 +2400,7 @@ class TripAgent:
             "tool_duration_sec": tool_sec,
             "thinking_mode": self.thinking_mode,
             "amap_uri": amap_uri,
+            "place_verifications": place_verifications,
         }
         await self._emit_event(
             on_event,
