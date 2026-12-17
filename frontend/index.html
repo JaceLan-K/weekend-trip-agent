@@ -472,6 +472,14 @@
             <span id="planStatusTag" class="text-xs font-medium text-slate-400">晴雨双方案 · 真实交通耗时核验</span>
           </div>
 
+          <!-- 规划完成核实摘要行（位于“行程方案”标题正下方） -->
+          <div
+            id="planSummaryBar"
+            class="hidden px-5 sm:px-6 py-2.5 bg-emerald-50/70 border-b border-emerald-100 text-xs font-medium text-emerald-800"
+          >
+            <p id="planSummaryText" class="leading-relaxed"></p>
+          </div>
+
           <div class="p-5 sm:p-7 lg:p-8 flex-1 flex flex-col">
             <!-- 生成前友好空状态（垂直居中，图标 + 一句提示，绝不留空洞） -->
             <div id="planEmpty" class="flex-1 flex flex-col items-center justify-center text-center py-16 px-4">
@@ -511,13 +519,10 @@
               </p>
             </div>
 
-            <!-- Markdown 实时逐字流式渲染正文容器 -->
-            <article id="planContent" class="hidden markdown-body"></article>
-
-            <!-- 行程地点核验结果列表（由后端比对高德工具调用记录自动生成） -->
+            <!-- 行程地点核验结果列表（位于摘要行之后、行程正文上方） -->
             <div
               id="placeVerificationBox"
-              class="hidden mt-6 pt-4 border-t border-slate-200/90"
+              class="hidden mb-5 pb-4 border-b border-slate-200/90"
             >
               <div class="flex flex-wrap items-center justify-between gap-2 mb-2.5">
                 <div class="inline-flex items-center gap-2">
@@ -531,6 +536,9 @@
               </div>
               <div id="placeVerificationList" class="flex flex-wrap gap-2"></div>
             </div>
+
+            <!-- Markdown 实时逐字流式渲染正文容器 -->
+            <article id="planContent" class="hidden markdown-body"></article>
           </div>
 
           <!-- 多轮修改操作区（位于行程区域下方，生成行程后自动出现） -->
@@ -696,6 +704,8 @@
     const planLoadingHint = document.getElementById('planLoadingHint');
     const planContent = document.getElementById('planContent');
     const planStatusTag = document.getElementById('planStatusTag');
+    const planSummaryBar = document.getElementById('planSummaryBar');
+    const planSummaryText = document.getElementById('planSummaryText');
     const placeVerificationBox = document.getElementById('placeVerificationBox');
     const placeVerificationCount = document.getElementById('placeVerificationCount');
     const placeVerificationList = document.getElementById('placeVerificationList');
@@ -712,6 +722,14 @@
     const restartBtn = document.getElementById('restartBtn');
 
     const ROUTE_COLORS = ['#2563eb', '#0d9488', '#7c3aed', '#ea580c'];
+    const ROUTE_DURATION_TOOLS = new Set([
+      'maps_direction_driving',
+      'maps_direction_walking',
+      'maps_direction_transit_integrated',
+      'maps_bicycling',
+      'maps_direction_bicycling',
+      'maps_distance'
+    ]);
     const MAX_QUERY_CHARS = 500;
     const MAX_PREVIOUS_PLAN_CHARS = 12000;
 
@@ -731,11 +749,13 @@
     let originalUserQuery = '';
     let latestPlanMarkdown = '';
     let currentPlaceVerifications = [];
+    let currentSummaryText = '';
     let revisionCount = 0;
     let activeRunIsRevision = false;
     let backupPlanBeforeRun = '';
     let backupAmapUriBeforeRun = '';
     let backupVerificationsBeforeRun = [];
+    let backupSummaryTextBeforeRun = '';
     const cardMap = new Map();
 
     if (window.marked) {
@@ -938,6 +958,7 @@
       planContent.classList.add('hidden');
       planContent.classList.remove('streaming-cursor');
       planContent.innerHTML = '';
+      setPlanSummaryText('');
       clearPlaceVerifications();
       planLoading.classList.remove('hidden');
       planLoadingHint.textContent = isRevision
@@ -961,11 +982,13 @@
       originalUserQuery = '';
       latestPlanMarkdown = '';
       currentPlaceVerifications = [];
+      currentSummaryText = '';
       revisionCount = 0;
       activeRunIsRevision = false;
       backupPlanBeforeRun = '';
       backupAmapUriBeforeRun = '';
       backupVerificationsBeforeRun = [];
+      backupSummaryTextBeforeRun = '';
 
       queryInput.value = '';
       revisionInput.value = '';
@@ -975,6 +998,7 @@
       exampleTags.forEach((btn) => {
         btn.disabled = false;
       });
+      setPlanSummaryText('');
       clearPlaceVerifications();
 
       statRound.textContent = '0';
@@ -1000,6 +1024,54 @@
 
       window.scrollTo({ top: 0, behavior: 'smooth' });
       queryInput.focus();
+    }
+
+    function setPlanSummaryText(text) {
+      const clean = String(text || '').trim();
+      currentSummaryText = clean;
+      if (clean) {
+        planSummaryText.textContent = clean;
+        planSummaryBar.classList.remove('hidden');
+      } else {
+        planSummaryText.textContent = '';
+        planSummaryBar.classList.add('hidden');
+      }
+    }
+
+    function renderPlanSummary(evt) {
+      const parts = [];
+      const trace = Array.isArray(evt && evt.trace) ? evt.trace : [];
+
+      if (trace.some((t) => t && !t.is_error && t.tool_name === 'maps_weather')) {
+        parts.push('天气已核对');
+      }
+
+      const rawPlaces = Array.isArray(evt && evt.place_verifications)
+        ? evt.place_verifications
+        : [];
+      const validPlaces = rawPlaces.filter(
+        (item) => item && typeof item.name === 'string' && item.name.trim()
+      );
+      if (validPlaces.length > 0) {
+        const verifiedTotal = validPlaces.filter((item) => Boolean(item.verified)).length;
+        parts.push(`地点已核实 ${verifiedTotal}/${validPlaces.length}`);
+      }
+
+      const routeCount = trace.filter(
+        (t) => t && !t.is_error && ROUTE_DURATION_TOOLS.has(t.tool_name)
+      ).length;
+      if (routeCount > 0) {
+        parts.push(`关键路段耗时已核实 ${routeCount} 段`);
+      }
+
+      if (
+        Boolean(evt && evt.amap_uri) ||
+        trace.some((t) => t && !t.is_error && t.tool_name === 'maps_schema_personal_map')
+      ) {
+        parts.push('专属地图已生成');
+      }
+
+      setPlanSummaryText(parts.join(' · '));
     }
 
     function clearPlaceVerifications() {
@@ -1900,6 +1972,7 @@
           }
 
           appendTimelineTimingSummary(evt);
+          renderPlanSummary(evt);
           renderPlaceVerifications(evt.place_verifications || []);
           extractAndRenderAmapQR(
             streamingMarkdown,
@@ -1921,6 +1994,7 @@
             streamingMarkdown = backupPlanBeforeRun;
             latestPlanMarkdown = backupPlanBeforeRun;
             scheduleStreamRender(true);
+            setPlanSummaryText(backupSummaryTextBeforeRun);
             renderPlaceVerifications(backupVerificationsBeforeRun);
             revisionPanel.classList.remove('hidden');
           } else if (!streamingMarkdown) {
@@ -1944,6 +2018,7 @@
       backupPlanBeforeRun = activeRunIsRevision ? latestPlanMarkdown : '';
       backupAmapUriBeforeRun = activeRunIsRevision ? currentAmapUri : '';
       backupVerificationsBeforeRun = activeRunIsRevision ? [...currentPlaceVerifications] : [];
+      backupSummaryTextBeforeRun = activeRunIsRevision ? currentSummaryText : '';
 
       const requestBody = { query };
       if (activeRunIsRevision && latestPlanMarkdown) {
@@ -2054,6 +2129,7 @@
           streamingMarkdown = backupPlanBeforeRun;
           latestPlanMarkdown = backupPlanBeforeRun;
           scheduleStreamRender(true);
+          setPlanSummaryText(backupSummaryTextBeforeRun);
           renderPlaceVerifications(backupVerificationsBeforeRun);
           revisionPanel.classList.remove('hidden');
         } else if (!streamingMarkdown) {
