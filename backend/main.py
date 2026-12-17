@@ -40,6 +40,14 @@ from backend.agent import (
     format_unpacked_exception_summary,
 )
 from backend.amap_mcp_client import PLACEHOLDER_KEYS
+from backend.limits import (
+    MAX_ORIGINAL_QUERY_LENGTH,
+    MAX_PREVIOUS_PLAN_LENGTH,
+    MAX_PREVIOUS_PLAN_REJECT_LENGTH,
+    MAX_PREVIOUS_VERIFIED_PLACES_COUNT,
+    MAX_QUERY_LENGTH,
+    MAX_SINGLE_PLACE_NAME_LENGTH,
+)
 
 # 避免 httpx 在 INFO 级别将带有 jscode 的上游请求 URL 打印到终端日志
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -59,13 +67,7 @@ JS_PLACEHOLDER_KEYS = {
     "your_api_key_here",
 }
 
-# 输入与限流安全配置
-MAX_QUERY_LENGTH = 500
-MAX_ORIGINAL_QUERY_LENGTH = 500
-MAX_PREVIOUS_PLAN_LENGTH = 6000
-MAX_PREVIOUS_PLAN_REJECT_LENGTH = 15000
-MAX_PREVIOUS_VERIFIED_PLACES_COUNT = 50
-MAX_SINGLE_PLACE_NAME_LENGTH = 80
+# 限流安全配置
 RATE_LIMIT_MAX_REQUESTS = 5
 AMAP_PROXY_MAX_REQUESTS = 120
 RATE_LIMIT_WINDOW_SECONDS = 60.0

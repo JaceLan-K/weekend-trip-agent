@@ -710,7 +710,7 @@
 
     const ROUTE_COLORS = ['#2563eb', '#0d9488', '#7c3aed', '#ea580c'];
     const MAX_QUERY_CHARS = 500;
-    const MAX_PREVIOUS_PLAN_CHARS = 6000;
+    const MAX_PREVIOUS_PLAN_CHARS = 12000;
 
     let isPlanning = false;
     let timerInterval = null;
@@ -1932,6 +1932,11 @@
     async function executePlanStream({ query, isRevision }) {
       if (isPlanning) return;
 
+      if (Boolean(isRevision) && latestPlanMarkdown && latestPlanMarkdown.length > MAX_PREVIOUS_PLAN_CHARS) {
+        showError('当前行程太长，无法继续修改，请点击「重新开始」重新规划。', true);
+        return;
+      }
+
       activeRunIsRevision = Boolean(isRevision);
       backupPlanBeforeRun = activeRunIsRevision ? latestPlanMarkdown : '';
       backupAmapUriBeforeRun = activeRunIsRevision ? currentAmapUri : '';
@@ -1942,7 +1947,7 @@
         if (originalUserQuery) {
           queryInput.value = originalUserQuery;
         }
-        requestBody.previous_plan = latestPlanMarkdown.slice(0, MAX_PREVIOUS_PLAN_CHARS);
+        requestBody.previous_plan = latestPlanMarkdown;
         if (originalUserQuery) {
           requestBody.original_query = originalUserQuery.slice(0, MAX_QUERY_CHARS);
         }

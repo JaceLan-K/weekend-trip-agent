@@ -43,6 +43,12 @@ except ImportError:  # pragma: no cover
     ZoneInfoNotFoundError = Exception  # type: ignore[assignment,misc]
 
 from backend.amap_mcp_client import AmapMCPClient
+from backend.limits import (
+    MAX_ORIGINAL_QUERY_LENGTH,
+    MAX_PREVIOUS_PLAN_LENGTH,
+    MAX_PREVIOUS_VERIFIED_PLACES_COUNT,
+    MAX_SINGLE_PLACE_NAME_LENGTH,
+)
 
 logger = logging.getLogger("weekend_trip_agent")
 if not logger.handlers:
@@ -236,12 +242,6 @@ def format_friendly_user_error(exc: BaseException) -> str:
 
 # 单次工具返回给大模型的最大字符数，避免极端情况下撑爆上下文窗口
 MAX_TOOL_OUTPUT_CHARS = 12000
-
-# 多轮修改输入安全长度上限（防止超长底稿撑爆上下文）
-MAX_PREVIOUS_PLAN_CHARS = 6000
-MAX_ORIGINAL_QUERY_CHARS = 500
-MAX_PREVIOUS_VERIFIED_PLACES = 50
-MAX_SINGLE_VERIFIED_PLACE_CHARS = 80
 
 # 匹配高德专属地图 / 客户端跳转 URI（amapuri://...）
 AMAP_URI_PATTERN = re.compile(r"amapuri://[^\s\"'`<>)\]]+", re.IGNORECASE)
@@ -2273,13 +2273,13 @@ class TripAgent:
             raise ValueError(err_msg)
 
         clean_prev_plan = self._sanitize_secrets((previous_plan or "").strip())
-        if len(clean_prev_plan) > MAX_PREVIOUS_PLAN_CHARS:
+        if len(clean_prev_plan) > MAX_PREVIOUS_PLAN_LENGTH:
             clean_prev_plan = (
-                f"{clean_prev_plan[:MAX_PREVIOUS_PLAN_CHARS]}\n...(上一版行程过长，后续已截断)"
+                f"{clean_prev_plan[:MAX_PREVIOUS_PLAN_LENGTH]}\n...(上一版行程过长，后续已截断)"
             )
         clean_orig_query = self._sanitize_secrets((original_query or "").strip())
-        if len(clean_orig_query) > MAX_ORIGINAL_QUERY_CHARS:
-            clean_orig_query = clean_orig_query[:MAX_ORIGINAL_QUERY_CHARS]
+        if len(clean_orig_query) > MAX_ORIGINAL_QUERY_LENGTH:
+            clean_orig_query = clean_orig_query[:MAX_ORIGINAL_QUERY_LENGTH]
         is_revision = bool(clean_prev_plan)
 
         overall_start = time.perf_counter()
@@ -2298,10 +2298,12 @@ class TripAgent:
 
         # 仅在多轮修改请求（携带 previous_plan）时继承上一轮已核实地点；全新规划严格忽略此字段
         if is_revision and previous_verified_places:
-            for raw_prev_place in previous_verified_places[:MAX_PREVIOUS_VERIFIED_PLACES]:
+            for raw_prev_place in previous_verified_places[
+                :MAX_PREVIOUS_VERIFIED_PLACES_COUNT
+            ]:
                 if isinstance(raw_prev_place, str):
                     clean_prev_place = self._sanitize_secrets(raw_prev_place.strip())[
-                        :MAX_SINGLE_VERIFIED_PLACE_CHARS
+                        :MAX_SINGLE_PLACE_NAME_LENGTH
                     ]
                     if clean_prev_place:
                         verified_amap_names.add(clean_prev_place)
