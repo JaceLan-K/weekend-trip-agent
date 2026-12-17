@@ -36,7 +36,9 @@ weekend-trip-agent/
 └── README.md                # 项目说明文档
 ```
 
-## 快速开始（Windows / Python 3.12）
+## 快速开始（Windows / Python 3.11+，推荐 3.12）
+
+> **环境要求**：需要 **Python 3.11 及以上版本**（后端规划总超时控制使用了 `asyncio.timeout`）。
 
 ### 1. 创建并激活虚拟环境
 
