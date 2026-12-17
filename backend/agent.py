@@ -149,12 +149,23 @@ def is_recoverable_mcp_disconnect(exc: BaseException) -> bool:
     """按异常类型与错误信息判断是否属于高德 MCP 连接断开（不依赖滞后的 `is_connected` 属性）。"""
     recoverable_types: list[type[BaseException]] = [
         httpx.ConnectError,
+        httpx.RemoteProtocolError,
+        httpx.ReadError,
+        httpx.WriteError,
         anyio.ClosedResourceError,
         anyio.BrokenResourceError,
         anyio.EndOfStream,
     ]
-    if _httpx2 is not None and hasattr(_httpx2, "ConnectError"):
-        recoverable_types.append(_httpx2.ConnectError)
+    if _httpx2 is not None:
+        for attr_name in (
+            "ConnectError",
+            "RemoteProtocolError",
+            "ReadError",
+            "WriteError",
+        ):
+            cls = getattr(_httpx2, attr_name, None)
+            if isinstance(cls, type):
+                recoverable_types.append(cls)
     recoverable_tuple = tuple(recoverable_types)
 
     candidates: list[BaseException] = []
@@ -165,13 +176,20 @@ def is_recoverable_mcp_disconnect(exc: BaseException) -> bool:
         if leaf.__context__ is not None:
             candidates.append(leaf.__context__)
 
+    disconnect_markers = (
+        "connection closed",
+        "session terminated",
+        "session not found",
+        "broken pipe",
+    )
     for item in candidates:
         if isinstance(item, recoverable_tuple):
             return True
         cls_name = type(item).__name__.lower()
         if cls_name in {"connecterror", "closedresourceerror", "brokenresourceerror"}:
             return True
-        if "connection closed" in str(item).lower():
+        msg_low = str(item).lower()
+        if any(marker in msg_low for marker in disconnect_markers):
             return True
     return False
 
@@ -1046,6 +1064,7 @@ class TripAgent:
         self._mcp_stop_event: asyncio.Event | None = None
         self._mcp_reconnect_lock = asyncio.Lock()
         self._mcp_session_gen = 0
+        self._mcp_broken = False
         self._in_context = False
 
         # 缓存从高德 MCP 动态获取并转换后的工具列表
@@ -1176,6 +1195,7 @@ class TripAgent:
         if (
             release_warm_slot
             and self._owns_warm_slot
+            and not self._mcp_broken
             and isinstance(self._mcp_client, AmapMCPClient)
             and self._mcp_holder_task is not None
             and not self._mcp_holder_task.done()
@@ -1880,10 +1900,14 @@ class TripAgent:
                     tool_name,
                     first_reason,
                 )
-                async with self._mcp_reconnect_lock:
-                    if self._mcp_session_gen == gen_before:
-                        await self._discard_and_reopen_mcp_session()
-                return await self._mcp_client.call_tool(tool_name, parsed_args)
+                try:
+                    async with self._mcp_reconnect_lock:
+                        if self._mcp_session_gen == gen_before:
+                            await self._discard_and_reopen_mcp_session()
+                    return await self._mcp_client.call_tool(tool_name, parsed_args)
+                except Exception:
+                    self._mcp_broken = True
+                    raise
             raise
 
     @staticmethod
