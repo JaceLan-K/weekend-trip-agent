@@ -64,6 +64,8 @@ MAX_QUERY_LENGTH = 500
 MAX_ORIGINAL_QUERY_LENGTH = 500
 MAX_PREVIOUS_PLAN_LENGTH = 6000
 MAX_PREVIOUS_PLAN_REJECT_LENGTH = 15000
+MAX_PREVIOUS_VERIFIED_PLACES_COUNT = 50
+MAX_SINGLE_PLACE_NAME_LENGTH = 80
 RATE_LIMIT_MAX_REQUESTS = 5
 AMAP_PROXY_MAX_REQUESTS = 120
 RATE_LIMIT_WINDOW_SECONDS = 60.0
@@ -203,6 +205,10 @@ class PlanStreamRequest(BaseModel):
     )
     original_query: str | None = Field(
         default=None, description="可选：最初的出行需求文本"
+    )
+    previous_verified_places: list[str] | None = Field(
+        default=None,
+        description="可选：上一轮核验列表中已核实（verified=true）的地点名称列表，仅在携带 previous_plan 修改时生效",
     )
 
 
@@ -414,6 +420,22 @@ async def plan_trip_stream(
         )
     clean_original_query: str | None = raw_orig_query or None
 
+    # 仅在修改请求（带有有效 previous_plan）时接收上一轮已核实地点；全新规划一律忽略该字段
+    clean_previous_verified_places: list[str] | None = None
+    if clean_previous_plan and payload.previous_verified_places:
+        sanitized_places: list[str] = []
+        for raw_place in payload.previous_verified_places[
+            :MAX_PREVIOUS_VERIFIED_PLACES_COUNT
+        ]:
+            if isinstance(raw_place, str):
+                trimmed_place = raw_place.strip()
+                if trimmed_place:
+                    sanitized_places.append(
+                        trimmed_place[:MAX_SINGLE_PLACE_NAME_LENGTH]
+                    )
+        if sanitized_places:
+            clean_previous_verified_places = sanitized_places
+
     client_ip = (
         http_request.client.host
         if http_request.client and http_request.client.host
@@ -444,6 +466,7 @@ async def plan_trip_stream(
                         clean_query,
                         previous_plan=clean_previous_plan,
                         original_query=clean_original_query,
+                        previous_verified_places=clean_previous_verified_places,
                     ):
                         if event.get("type") in {"final", "error"}:
                             emitted_terminal = True

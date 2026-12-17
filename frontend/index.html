@@ -1943,6 +1943,19 @@
         if (originalUserQuery) {
           requestBody.original_query = originalUserQuery.slice(0, MAX_QUERY_CHARS);
         }
+        const prevVerifiedNames = backupVerificationsBeforeRun
+          .filter(
+            (item) =>
+              item &&
+              Boolean(item.verified) &&
+              typeof item.name === 'string' &&
+              item.name.trim()
+          )
+          .map((item) => item.name.trim().slice(0, 80))
+          .slice(0, 50);
+        if (prevVerifiedNames.length > 0) {
+          requestBody.previous_verified_places = prevVerifiedNames;
+        }
       } else {
         originalUserQuery = query;
         latestPlanMarkdown = '';
