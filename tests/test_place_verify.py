@@ -61,3 +61,74 @@ def test_action_verb_before_place_name_is_stripped() -> None:
         city_hint="杭州",
     )
     assert verifications == [{"name": "浙江省科技馆", "verified": True}]
+
+
+def test_rule_a_and_rule_b_merge_verb_prefix_and_drop_generic_refs() -> None:
+    verifications = build_place_verifications(
+        answer_markdown=(
+            "9:30 畅游浙江省科技馆，深入科技馆的互动展区，畅玩科技馆儿童区\n"
+            "14:00 前往中国杭州低碳科技馆"
+        ),
+        verified_amap_names={"浙江省科技馆", "中国杭州低碳科技馆"},
+        city_hint="杭州",
+    )
+    assert verifications == [
+        {"name": "浙江省科技馆", "verified": True},
+        {"name": "中国杭州低碳科技馆", "verified": True},
+    ]
+
+    verifications_with_map = build_place_verifications(
+        answer_markdown="9:30 畅游浙江省科技馆，深入科技馆的互动展区，畅玩科技馆儿童区",
+        verified_amap_names={"浙江省科技馆", "中国杭州低碳科技馆"},
+        personal_map_stations=["浙江省科技馆", "中国杭州低碳科技馆"],
+        city_hint="杭州",
+    )
+    assert verifications_with_map == [
+        {"name": "浙江省科技馆", "verified": True},
+        {"name": "中国杭州低碳科技馆", "verified": True},
+    ]
+
+
+def test_rule_b_keeps_distinct_real_museums_with_same_suffix() -> None:
+    for verified_set in ({"杭州博物馆", "中国丝绸博物馆"}, set()):
+        expected_verified = bool(verified_set)
+        verifications = build_place_verifications(
+            answer_markdown="参观杭州博物馆，再逛中国丝绸博物馆",
+            verified_amap_names=verified_set,
+            city_hint="杭州",
+        )
+        assert verifications == [
+            {"name": "杭州博物馆", "verified": expected_verified},
+            {"name": "中国丝绸博物馆", "verified": expected_verified},
+        ]
+
+
+def test_rule_b_lone_generic_ref_kept_without_crash() -> None:
+    verifications = build_place_verifications(
+        answer_markdown="9:30 畅玩科技馆",
+        verified_amap_names=set(),
+        city_hint="杭州",
+    )
+    assert verifications == [{"name": "畅玩科技馆", "verified": False}]
+
+
+def test_distinct_places_not_merged_by_new_rules() -> None:
+    xihu_res = build_place_verifications(
+        answer_markdown="### 上午 9:30 ｜ 西湖\n### 下午 14:00 ｜ 西湖博物馆",
+        verified_amap_names={"西湖", "西湖博物馆"},
+        city_hint="杭州",
+    )
+    assert xihu_res == [
+        {"name": "西湖", "verified": True},
+        {"name": "西湖博物馆", "verified": True},
+    ]
+
+    zoo_res = build_place_verifications(
+        answer_markdown="上午去杭州动物园，下午去杭州野生动物世界",
+        verified_amap_names={"杭州动物园", "杭州野生动物世界"},
+        city_hint="杭州",
+    )
+    assert zoo_res == [
+        {"name": "杭州动物园", "verified": True},
+        {"name": "杭州野生动物世界", "verified": True},
+    ]

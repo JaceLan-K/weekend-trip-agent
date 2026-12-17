@@ -416,6 +416,26 @@ ALLOWED_PREFIX_MATCH_SUFFIXES: frozenset[str] = frozenset(
 )
 _BRANCH_HALL_SUFFIX_RE = re.compile(r"^[\u4e00-\u9fa5]{2,3}馆$")
 
+# 规则 A：候选名以已核实名称结尾时，允许归并的前置汉字长度（1～3 个汉字）
+_SHORT_LEADING_CN_PREFIX_RE = re.compile(r"^[\u4e00-\u9fa5]{1,3}$")
+
+# 规则 B：常见场馆通用词与泛称指代前置汉字正则（1～2 个汉字 + 通用词）
+GENERIC_VENUE_REF_SUFFIXES: tuple[str, ...] = (
+    "科技馆",
+    "博物馆",
+    "美术馆",
+    "图书馆",
+    "动物园",
+    "植物园",
+    "海洋馆",
+    "水族馆",
+    "公园",
+    "乐园",
+    "景区",
+    "古镇",
+)
+_GENERIC_REF_PREFIX_RE = re.compile(r"^[\u4e00-\u9fa5]{1,2}$")
+
 
 def normalize_place_name(name: str) -> str:
     """规范化地点名称：去除首尾装饰符、括号内补充说明、全部空白及常见连接标点。"""
@@ -489,6 +509,87 @@ def _pick_fuller_place_name(name_a: str, name_b: str) -> str:
     len_a = len(normalize_place_name(name_a))
     len_b = len(normalize_place_name(name_b))
     return name_b if len_b > len_a else name_a
+
+
+def _has_short_cn_prefix_before(
+    candidate_name: str,
+    target_name: str,
+    excluded_norms: set[str],
+) -> bool:
+    """规则 A：判断候选名是否仅在已核实/已合并地点名之前多出 1～3 个汉字（如“畅游浙江省科技馆”->“浙江省科技馆”）。"""
+    cand_norm = normalize_place_name(candidate_name)
+    target_norm = normalize_place_name(target_name)
+    if (
+        len(target_norm) < 2
+        or target_norm in excluded_norms
+        or len(cand_norm) <= len(target_norm)
+        or not cand_norm.endswith(target_norm)
+    ):
+        return False
+    prefix = cand_norm[: len(cand_norm) - len(target_norm)]
+    return _SHORT_LEADING_CN_PREFIX_RE.match(prefix) is not None
+
+
+def _extract_generic_venue_ref_suffix(
+    place_name: str,
+    city_hint: str = "",
+) -> str | None:
+    """规则 B：若地点为“1～2 个汉字 + 常见场馆通用词”（排除城市名修饰的真实地名），返回该通用词。"""
+    norm = normalize_place_name(place_name)
+    clean_city = normalize_place_name(city_hint).rstrip("市")
+    for suffix in GENERIC_VENUE_REF_SUFFIXES:
+        if norm.endswith(suffix) and len(norm) > len(suffix):
+            prefix = norm[: len(norm) - len(suffix)]
+            if _GENERIC_REF_PREFIX_RE.match(prefix):
+                if _CITY_PREFIX_RE.fullmatch(prefix) or (
+                    clean_city and prefix == clean_city
+                ):
+                    return None
+                return suffix
+    return None
+
+
+def _can_merge_place_entries(
+    name_a: str,
+    verified_a: bool,
+    name_b: str,
+    verified_b: bool,
+    excluded_norms: set[str],
+    city_hint: str = "",
+) -> bool:
+    """合并判定：包含等价/全称简称合并，以及规则 A（未核实项以已核实项结尾且前置 1～3 汉字）。"""
+    if _are_same_place_for_merge(name_a, name_b, excluded_norms, city_hint=city_hint):
+        return True
+    if ("停车场" in name_a) != ("停车场" in name_b):
+        return False
+    if verified_a and not verified_b:
+        return _has_short_cn_prefix_before(name_b, name_a, excluded_norms)
+    if verified_b and not verified_a:
+        return _has_short_cn_prefix_before(name_a, name_b, excluded_norms)
+    return False
+
+
+def _pick_merged_place_name(
+    name_a: str,
+    verified_a: bool,
+    name_b: str,
+    verified_b: bool,
+    excluded_norms: set[str],
+) -> str:
+    """合并后保留名称：命中规则 A 时保留已核实全称，避免被前置动词污染。"""
+    if (
+        verified_a
+        and not verified_b
+        and _has_short_cn_prefix_before(name_b, name_a, excluded_norms)
+    ):
+        return name_a
+    if (
+        verified_b
+        and not verified_a
+        and _has_short_cn_prefix_before(name_a, name_b, excluded_norms)
+    ):
+        return name_b
+    return _pick_fuller_place_name(name_a, name_b)
 
 
 def _are_same_place_for_merge(
@@ -813,6 +914,18 @@ def build_place_verifications(
     # 4) 按行程正文出现顺序排序并合并同名地点的简称与全称：
     #    保留更完整的名称，只要其中一个已核实，合并后即标为 verified=True
     raw_candidates.sort(key=lambda item: item[0])
+
+    # 预处理已核实地点清单（按规范化长度降序），供规则 A 识别被前置动词污染的候选名
+    verified_suffix_targets: list[tuple[str, str, bool]] = []
+    for raw_v in verified_amap_names:
+        if not raw_v:
+            continue
+        v_disp = _clean_display_place_name(raw_v)
+        v_norm = normalize_place_name(v_disp)
+        if len(v_norm) >= 2 and v_norm not in excluded_norms:
+            verified_suffix_targets.append((v_disp, v_norm, "停车场" in raw_v))
+    verified_suffix_targets.sort(key=lambda item: len(item[1]), reverse=True)
+
     merged_entries: list[dict[str, Any]] = []
 
     for pos, disp_name in raw_candidates:
@@ -821,18 +934,37 @@ def build_place_verifications(
         cand_verified = is_place_verified_by_amap(
             disp_name, verified_amap_names, city_hint=city_hint
         )
+        # 规则 A：若候选名以已核实全称结尾且仅多出 1～3 个前置汉字，直接还原为已核实全称
+        if not cand_verified:
+            cand_has_parking = "停车场" in disp_name
+            for v_disp, _v_norm, v_has_parking in verified_suffix_targets:
+                if v_has_parking != cand_has_parking:
+                    continue
+                if _has_short_cn_prefix_before(disp_name, v_disp, excluded_norms):
+                    disp_name = v_disp
+                    cand_verified = True
+                    break
 
         matched_entry: dict[str, Any] | None = None
         for entry in merged_entries:
-            if _are_same_place_for_merge(
-                entry["name"], disp_name, excluded_norms, city_hint=city_hint
+            if _can_merge_place_entries(
+                entry["name"],
+                entry["verified"],
+                disp_name,
+                cand_verified,
+                excluded_norms,
+                city_hint=city_hint,
             ):
                 matched_entry = entry
                 break
 
         if matched_entry is not None:
-            matched_entry["name"] = _pick_fuller_place_name(
-                matched_entry["name"], disp_name
+            matched_entry["name"] = _pick_merged_place_name(
+                matched_entry["name"],
+                matched_entry["verified"],
+                disp_name,
+                cand_verified,
+                excluded_norms,
             )
             matched_entry["verified"] = bool(
                 matched_entry["verified"] or cand_verified
@@ -853,14 +985,20 @@ def build_place_verifications(
         changed = False
         for i in range(len(merged_entries)):
             for j in range(i + 1, len(merged_entries)):
-                if _are_same_place_for_merge(
+                if _can_merge_place_entries(
                     merged_entries[i]["name"],
+                    merged_entries[i]["verified"],
                     merged_entries[j]["name"],
+                    merged_entries[j]["verified"],
                     excluded_norms,
                     city_hint=city_hint,
                 ):
-                    merged_entries[i]["name"] = _pick_fuller_place_name(
-                        merged_entries[i]["name"], merged_entries[j]["name"]
+                    merged_entries[i]["name"] = _pick_merged_place_name(
+                        merged_entries[i]["name"],
+                        merged_entries[i]["verified"],
+                        merged_entries[j]["name"],
+                        merged_entries[j]["verified"],
+                        excluded_norms,
                     )
                     merged_entries[i]["verified"] = bool(
                         merged_entries[i]["verified"] or merged_entries[j]["verified"]
@@ -873,6 +1011,30 @@ def build_place_verifications(
                     break
             if changed:
                 break
+
+    # 规则 B：过滤“1～2 个汉字 + 常见场馆通用词”的泛称指代（仅在同行程存在同类真实场馆时丢弃）
+    if len(merged_entries) > 1:
+        filtered_entries: list[dict[str, Any]] = []
+        for idx, entry in enumerate(merged_entries):
+            if not entry["verified"]:
+                ref_suffix = _extract_generic_venue_ref_suffix(
+                    entry["name"], city_hint=city_hint
+                )
+                if ref_suffix is not None and any(
+                    other_idx != idx
+                    and normalize_place_name(other["name"]).endswith(ref_suffix)
+                    and (
+                        other["verified"]
+                        or _extract_generic_venue_ref_suffix(
+                            other["name"], city_hint=city_hint
+                        )
+                        is None
+                    )
+                    for other_idx, other in enumerate(merged_entries)
+                ):
+                    continue
+            filtered_entries.append(entry)
+        merged_entries = filtered_entries
 
     merged_entries.sort(key=lambda item: item["pos"])
     return [
