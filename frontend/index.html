@@ -465,6 +465,9 @@
             </div>
           </div>
           <div id="amapContainer" class="w-full bg-slate-100" style="height: 360px;"></div>
+          <p class="px-5 py-2 bg-slate-50/70 border-t border-slate-100 text-[11px] text-slate-500">
+            地图连线为示意，交通方式和时长以行程正文及手机高德扫码为准
+          </p>
         </section>
 
         <!-- 行程方案正文卡片 -->
@@ -476,7 +479,7 @@
               </svg>
               <h2 class="text-base font-bold text-slate-900">行程方案</h2>
             </div>
-            <span id="planStatusTag" class="text-xs font-medium text-slate-400">晴雨双方案 · 真实交通耗时核验</span>
+            <span id="planStatusTag" class="text-xs font-medium text-slate-400">晴雨双方案 · 关键路段已用高德核实</span>
           </div>
 
           <!-- 规划完成核实摘要行（位于“行程方案”标题正下方） -->
@@ -645,7 +648,7 @@
   <!-- 页面底部固定免责提示 -->
   <footer class="fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur border-t border-slate-200 py-2 px-4 text-center shadow-2xs">
     <p class="text-xs text-slate-500">
-      行程中的票价、营业时间等信息由 AI 估算，请以官方实时信息为准
+      费用为 AI 估算；开放时间以高德详情为准，标注未核实的请以官方信息为准
     </p>
   </footer>
 
@@ -1028,7 +1031,7 @@
       planContent.classList.add('hidden');
       planLoading.classList.add('hidden');
       planEmpty.classList.remove('hidden');
-      planStatusTag.textContent = '晴雨双方案 · 真实交通耗时核验';
+      planStatusTag.textContent = '晴雨双方案 · 关键路段已用高德核实';
 
       window.scrollTo({ top: 0, behavior: 'smooth' });
       queryInput.focus();
