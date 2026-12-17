@@ -88,6 +88,9 @@ _WARM_CHECKED_OUT: bool = False
 # 最多允许的工具调用轮数（第 3 轮工具返回后强制不再提供 tools 直接生成最终行程）
 MAX_TOOL_ROUNDS = 3
 
+# 进程级高德工具并发信号量（跨请求共享，匹配高德个人开发者 Key 的 3 QPS 配额）
+_AMAP_QPS_SEM = asyncio.Semaphore(3)
+
 
 async def close_warm_mcp_session() -> None:
     """服务关闭时安全释放进程级预热的高德 MCP 会话。"""
@@ -1029,6 +1032,7 @@ class TripAgent:
         client_kwargs: dict[str, Any] = {
             "api_key": self._llm_api_key,
             "timeout": 120.0,
+            "max_retries": 1,
         }
         if self.base_url:
             client_kwargs["base_url"] = self.base_url
@@ -1243,9 +1247,16 @@ class TripAgent:
         raise last_exc
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        """退出异步上下文，安全关闭高德 MCP 连接（任何关闭期残余异常均不会覆盖已完成的结果）。"""
+        """退出异步上下文，安全关闭高德 MCP 连接与大模型客户端（任何关闭期残余异常均不会覆盖已完成的结果）。"""
         self._in_context = False
         await self._stop_isolated_mcp_session()
+        try:
+            await self._llm_client.close()
+        except Exception as close_exc:
+            safe_err = self._sanitize_secrets(
+                format_unpacked_exception_summary(close_exc)
+            )
+            logger.warning("关闭大模型客户端时捕获异常（已忽略）：%s", safe_err)
 
     async def list_available_models(self) -> list[str]:
         """查询当前大模型接口支持的可用模型 ID 列表（用于模型名填错时辅助提示）。"""
@@ -2357,11 +2368,10 @@ class TripAgent:
                     messages.append(assistant_history_item)
 
                     # 预先按原顺序分配 step 编号，并用 asyncio.gather 并行执行本轮所有工具调用
-                    # 使用信号量控制瞬时并发为 3（匹配高德个人开发者 Key 的 3 QPS 配额）
+                    # 使用全局共享信号量控制瞬时并发为 3（匹配高德个人开发者 Key 的 3 QPS 配额）
                     base_step = step_counter
                     step_counter += len(tool_calls)
                     tool_batch_start = time.perf_counter()
-                    amap_qps_sem = asyncio.Semaphore(3)
 
                     async def _run_parallel_tool(
                         batch_offset: int,
@@ -2392,7 +2402,7 @@ class TripAgent:
                         if batch_offset > 0:
                             await asyncio.sleep(batch_offset * 0.04)
 
-                        async with amap_qps_sem:
+                        async with _AMAP_QPS_SEM:
                             feedback, t_item = await self._execute_single_tool(
                                 step_index=assigned_step,
                                 round_index=round_idx,

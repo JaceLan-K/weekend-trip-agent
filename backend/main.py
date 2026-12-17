@@ -146,6 +146,23 @@ def _read_env_setting(key: str) -> str:
     return os.getenv(key, "").strip()
 
 
+def _parse_positive_env(key: str, default: int | float, caster: Any) -> Any:
+    """读取正数环境变量（进程环境变量优先，其次 `.env`），非法或非正数时回退默认值。"""
+    raw = os.getenv(key) or _read_env_setting(key)
+    try:
+        val = caster(raw)
+        return val if val > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+PLAN_TOTAL_TIMEOUT_SEC: float = _parse_positive_env(
+    "PLAN_TOTAL_TIMEOUT_SEC", 150.0, float
+)
+MAX_CONCURRENT_PLANS: int = _parse_positive_env("MAX_CONCURRENT_PLANS", 3, int)
+_plan_semaphore = asyncio.Semaphore(MAX_CONCURRENT_PLANS)
+
+
 def _get_amap_js_key() -> str:
     """读取高德 Web 端（JS API 2.0）Key；若未配置或为占位符则返回空字符串。"""
     val = _read_env_setting("AMAP_JS_KEY")
@@ -444,89 +461,115 @@ async def plan_trip_stream(
     await _enforce_ip_rate_limit(client_ip)
 
     async def _sse_generator() -> AsyncIterator[str]:
-        load_dotenv(dotenv_path=ENV_FILE_PATH, override=True)
-        try:
-            agent = TripAgent()
-        except Exception as init_exc:
-            unpacked_init = _mask_any_env_secrets(
-                format_unpacked_exception_summary(init_exc)
+        if _plan_semaphore.locked():
+            yield _format_sse_event(
+                {"type": "error", "message": "当前使用人数较多，请 1 分钟后再试。"}
             )
-            uvicorn_logger.error("初始化 TripAgent 失败：%s", unpacked_init)
-            friendly_init = _mask_any_env_secrets(format_friendly_user_error(init_exc))
-            yield _format_sse_event({"type": "error", "message": friendly_init})
             return
 
-        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
-
-        async def _run_agent_worker() -> None:
-            emitted_terminal = False
+        async with _plan_semaphore:
+            load_dotenv(dotenv_path=ENV_FILE_PATH, override=True)
             try:
-                async with agent:
-                    async for event in agent.stream_events(
-                        clean_query,
-                        previous_plan=clean_previous_plan,
-                        original_query=clean_original_query,
-                        previous_verified_places=clean_previous_verified_places,
-                    ):
-                        if event.get("type") in {"final", "error"}:
-                            emitted_terminal = True
-                        await queue.put(event)
-            except Exception as exc:
-                unpacked_summary = _mask_any_env_secrets(
-                    format_unpacked_exception_summary(exc)
+                agent = TripAgent()
+            except Exception as init_exc:
+                unpacked_init = _mask_any_env_secrets(
+                    format_unpacked_exception_summary(init_exc)
                 )
-                masked_tb = _mask_any_env_secrets(
-                    "".join(
-                        traceback.format_exception(type(exc), exc, exc.__traceback__)
+                uvicorn_logger.error("初始化 TripAgent 失败：%s", unpacked_init)
+                friendly_init = _mask_any_env_secrets(
+                    format_friendly_user_error(init_exc)
+                )
+                yield _format_sse_event({"type": "error", "message": friendly_init})
+                return
+
+            queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+
+            async def _run_agent_worker() -> None:
+                emitted_terminal = False
+                try:
+                    async with asyncio.timeout(PLAN_TOTAL_TIMEOUT_SEC):
+                        async with agent:
+                            async for event in agent.stream_events(
+                                clean_query,
+                                previous_plan=clean_previous_plan,
+                                original_query=clean_original_query,
+                                previous_verified_places=clean_previous_verified_places,
+                            ):
+                                if event.get("type") in {"final", "error"}:
+                                    emitted_terminal = True
+                                await queue.put(event)
+                except TimeoutError:
+                    uvicorn_logger.warning(
+                        "规划流超过总时限（%.1fs），已中止本次规划。",
+                        PLAN_TOTAL_TIMEOUT_SEC,
                     )
-                )
-                uvicorn_logger.error(
-                    "规划流发生异常 | 拆解后的子异常原因：%s\n完整堆栈：\n%s",
-                    unpacked_summary,
-                    masked_tb,
-                )
-                if not emitted_terminal:
-                    friendly_msg = _mask_any_env_secrets(
-                        format_friendly_user_error(exc)
+                    if not emitted_terminal:
+                        await queue.put(
+                            {
+                                "type": "error",
+                                "message": "规划超时了，请稍后重试或把需求写得更简单一点。",
+                            }
+                        )
+                except Exception as exc:
+                    unpacked_summary = _mask_any_env_secrets(
+                        format_unpacked_exception_summary(exc)
                     )
-                    await queue.put({"type": "error", "message": friendly_msg})
+                    masked_tb = _mask_any_env_secrets(
+                        "".join(
+                            traceback.format_exception(
+                                type(exc), exc, exc.__traceback__
+                            )
+                        )
+                    )
+                    uvicorn_logger.error(
+                        "规划流发生异常 | 拆解后的子异常原因：%s\n完整堆栈：\n%s",
+                        unpacked_summary,
+                        masked_tb,
+                    )
+                    if not emitted_terminal:
+                        friendly_msg = _mask_any_env_secrets(
+                            format_friendly_user_error(exc)
+                        )
+                        await queue.put({"type": "error", "message": friendly_msg})
+                finally:
+                    await queue.put(None)
+
+            worker_task = asyncio.create_task(_run_agent_worker())
+            try:
+                while True:
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=10.0)
+                    except asyncio.TimeoutError:
+                        yield ": heartbeat\n\n"
+                        continue
+
+                    if event is None:
+                        break
+                    if event.get("type") == "final":
+                        pv_list = event.get("place_verifications") or []
+                        pv_ok = sum(
+                            1
+                            for item in pv_list
+                            if isinstance(item, dict) and item.get("verified")
+                        )
+                        uvicorn_logger.info(
+                            "行程规划完成 | 总耗时: %.2fs | 模型轮数: %s 轮 | 工具调用: %s 次 | 模型思考/生成总耗时: %.2fs | 工具总耗时: %.2fs | 地点核验: %d/%d 已核实",
+                            float(event.get("total_duration_sec") or 0.0),
+                            event.get("rounds_used"),
+                            event.get("total_tool_calls"),
+                            float(event.get("llm_duration_sec") or 0.0),
+                            float(event.get("tool_duration_sec") or 0.0),
+                            pv_ok,
+                            len(pv_list),
+                        )
+                    yield _format_sse_event(event)
             finally:
-                await queue.put(None)
-
-        worker_task = asyncio.create_task(_run_agent_worker())
-        try:
-            while True:
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=10.0)
-                except asyncio.TimeoutError:
-                    yield ": heartbeat\n\n"
-                    continue
-
-                if event is None:
-                    break
-                if event.get("type") == "final":
-                    pv_list = event.get("place_verifications") or []
-                    pv_ok = sum(
-                        1 for item in pv_list if isinstance(item, dict) and item.get("verified")
-                    )
-                    uvicorn_logger.info(
-                        "行程规划完成 | 总耗时: %.2fs | 模型轮数: %s 轮 | 工具调用: %s 次 | 模型思考/生成总耗时: %.2fs | 工具总耗时: %.2fs | 地点核验: %d/%d 已核实",
-                        float(event.get("total_duration_sec") or 0.0),
-                        event.get("rounds_used"),
-                        event.get("total_tool_calls"),
-                        float(event.get("llm_duration_sec") or 0.0),
-                        float(event.get("tool_duration_sec") or 0.0),
-                        pv_ok,
-                        len(pv_list),
-                    )
-                yield _format_sse_event(event)
-        finally:
-            if not worker_task.done():
-                worker_task.cancel()
-                try:
-                    await worker_task
-                except asyncio.CancelledError:
-                    pass
+                if not worker_task.done():
+                    worker_task.cancel()
+                    try:
+                        await worker_task
+                    except asyncio.CancelledError:
+                        pass
 
     return StreamingResponse(
         _sse_generator(),

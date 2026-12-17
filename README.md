@@ -79,6 +79,10 @@ LLM_BASE_URL=https://api.deepseek.com
 LLM_MODEL=deepseek-v4-pro
 # 大模型思考模式（disabled 默认关闭以大幅提速 / enabled 开启深度思考）
 LLM_THINKING=disabled
+
+# 整次行程规划总超时时间（秒，默认 150）与全局最大并发规划数（默认 3）
+PLAN_TOTAL_TIMEOUT_SEC=150
+MAX_CONCURRENT_PLANS=3
 ```
 
 > **安全说明**：所有密钥仅从 `.env` 读取，前端代码、SSE 推送事件与终端日志均自动脱敏，不会暴露任何 Key 明文。
