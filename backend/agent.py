@@ -376,6 +376,24 @@ GENERIC_PLACE_STOPWORDS: frozenset[str] = frozenset(
 # maps_geo 粗粒度行政区级别（命中时不把查询地址/建筑/社区当作已核实地点）
 COARSE_GEO_LEVELS: frozenset[str] = frozenset({"国家", "省", "市", "区县"})
 
+# 前缀对齐允许的后缀白名单与分馆后缀正则（避免编造分店/二期乐园绕过核验）
+ALLOWED_PREFIX_MATCH_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "东门",
+        "西门",
+        "南门",
+        "北门",
+        "正门",
+        "景区",
+        "风景区",
+        "主馆",
+        "总馆",
+        "本馆",
+        "游客中心",
+    }
+)
+_BRANCH_HALL_SUFFIX_RE = re.compile(r"^[\u4e00-\u9fa5]{2,3}馆$")
+
 
 def normalize_place_name(name: str) -> str:
     """规范化地点名称：去除首尾装饰符、括号内补充说明、全部空白及常见连接标点。"""
@@ -531,14 +549,23 @@ def is_place_verified_by_amap(
             continue
         if cand_vars & v_vars:
             return True
-        # 针对 ≥4 字的专有场馆名允许安全前缀对齐（如“浙江自然博物院”匹配“浙江自然博物院杭州馆”）
+        # 针对 ≥4 字的专有场馆名允许受限前缀对齐（仅放行白名单后缀或 2~3 字分馆名后缀，如“浙江自然博物院”匹配“浙江自然博物院杭州馆”）
         for c_item in cand_vars:
             if len(c_item) < 4:
                 continue
             for v_item in v_vars:
                 if len(v_item) < 4:
                     continue
-                if v_item.startswith(c_item) or c_item.startswith(v_item):
+                if v_item.startswith(c_item):
+                    extra_suffix = v_item[len(c_item) :]
+                elif c_item.startswith(v_item):
+                    extra_suffix = c_item[len(v_item) :]
+                else:
+                    continue
+                if (
+                    extra_suffix in ALLOWED_PREFIX_MATCH_SUFFIXES
+                    or _BRANCH_HALL_SUFFIX_RE.match(extra_suffix) is not None
+                ):
                     return True
     return False
 
