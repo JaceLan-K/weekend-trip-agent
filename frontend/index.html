@@ -445,6 +445,13 @@
               <h2 id="webMapTitle" class="text-sm sm:text-base font-bold text-slate-900 truncate">
                 行程路线地图
               </h2>
+              <button
+                id="scrollToQrBtn"
+                type="button"
+                class="hidden inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200/80 text-xs font-medium shrink-0 transition cursor-pointer"
+              >
+                📱 手机扫码打开同一条路线
+              </button>
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <div id="webMapLegend" class="flex flex-wrap items-center gap-2 text-xs"></div>
@@ -695,6 +702,7 @@
 
     const webMapCard = document.getElementById('webMapCard');
     const webMapTitle = document.getElementById('webMapTitle');
+    const scrollToQrBtn = document.getElementById('scrollToQrBtn');
     const webMapLegend = document.getElementById('webMapLegend');
     const fitMapViewBtn = document.getElementById('fitMapViewBtn');
     const amapContainer = document.getElementById('amapContainer');
@@ -948,7 +956,7 @@
 
       if (!isRevision) {
         currentAmapUri = '';
-        qrCard.classList.add('hidden');
+        setQrSectionVisible(false);
         qrCanvasWrap.innerHTML = '';
         clearWebTripMap();
         revisionPanel.classList.add('hidden');
@@ -1011,7 +1019,7 @@
       timelineList.classList.add('hidden');
       timelineEmpty.classList.remove('hidden');
 
-      qrCard.classList.add('hidden');
+      setQrSectionVisible(false);
       qrCanvasWrap.innerHTML = '';
       clearWebTripMap();
 
@@ -1407,6 +1415,16 @@
       timelineContainer.scrollTop = timelineContainer.scrollHeight;
     }
 
+    function setQrSectionVisible(visible) {
+      if (visible) {
+        qrCard.classList.remove('hidden');
+        scrollToQrBtn.classList.remove('hidden');
+      } else {
+        qrCard.classList.add('hidden');
+        scrollToQrBtn.classList.add('hidden');
+      }
+    }
+
     function extractAndRenderAmapQR(markdownText, explicitUri) {
       let uri = explicitUri || '';
       if (!uri && markdownText) {
@@ -1416,7 +1434,7 @@
         }
       }
       if (!uri) {
-        qrCard.classList.add('hidden');
+        setQrSectionVisible(false);
         return;
       }
 
@@ -1444,7 +1462,7 @@
             }
           );
           qrCanvasWrap.appendChild(canvas);
-          qrCard.classList.remove('hidden');
+          setQrSectionVisible(true);
         } else if (window.QRCode) {
           const level = window.QRCode.CorrectLevel ? window.QRCode.CorrectLevel.L : 1;
           new window.QRCode(qrCanvasWrap, {
@@ -1455,7 +1473,7 @@
             colorLight: '#ffffff',
             correctLevel: level
           });
-          qrCard.classList.remove('hidden');
+          setQrSectionVisible(true);
         }
       } catch (qrErr) {
         console.error('生成二维码失败:', qrErr);
@@ -2233,6 +2251,15 @@
           amapInstance.setFitView(currentMapOverlays, false, [44, 44, 44, 44]);
         } catch (_) {}
       }
+    });
+
+    scrollToQrBtn.addEventListener('click', () => {
+      if (qrCard.classList.contains('hidden')) return;
+      qrCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      qrCard.classList.add('ring-4', 'ring-blue-400/70');
+      setTimeout(() => {
+        qrCard.classList.remove('ring-4', 'ring-blue-400/70');
+      }, 1600);
     });
 
     copyUriBtn.addEventListener('click', async () => {
