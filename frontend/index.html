@@ -1902,6 +1902,9 @@
             streamingMarkdown,
             evt.amap_uri || (activeRunIsRevision ? backupAmapUriBeforeRun : '')
           );
+          if (evt.truncated) {
+            showError('行程内容可能被截断，不完整，请点击「按意见修改」让我补全，或精简需求后重试。');
+          }
           break;
         }
 

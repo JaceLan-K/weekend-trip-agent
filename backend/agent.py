@@ -1046,6 +1046,18 @@ class TripAgent:
         # 限制工具调用轮数最多 3 轮（第 3 轮工具返回后强制不再提供 tools 直接生成最终行程）
         self.max_iterations = min(MAX_TOOL_ROUNDS, max(1, max_iterations))
 
+        raw_max_tokens = os.getenv("LLM_MAX_TOKENS", "").strip()
+        parsed_max_tokens: int | None = None
+        if raw_max_tokens:
+            try:
+                val = int(raw_max_tokens)
+                if val > 0:
+                    parsed_max_tokens = val
+            except ValueError:
+                parsed_max_tokens = None
+        self.max_tokens: int | None = parsed_max_tokens
+        self._last_finish_reason: str | None = None
+
         # 初始化 OpenAI 兼容异步客户端
         client_kwargs: dict[str, Any] = {
             "api_key": self._llm_api_key,
@@ -1591,6 +1603,8 @@ class TripAgent:
             "stream": True,
             "extra_body": self._build_thinking_extra_body(),
         }
+        if self.max_tokens is not None:
+            req_kwargs["max_tokens"] = self.max_tokens
         if include_tools:
             req_kwargs["tools"] = self._openai_tools
             req_kwargs["tool_choice"] = "auto"
@@ -1603,12 +1617,16 @@ class TripAgent:
         tool_calls_acc: dict[int, dict[str, str]] = {}
         emitted_delta = False
         pending_stream_buf = ""
+        finish_reason: str | None = None
 
         if hasattr(response, "__aiter__"):
             async for chunk in response:
                 choices = getattr(chunk, "choices", None)
                 if not choices:
                     continue
+                chunk_finish_reason = getattr(choices[0], "finish_reason", None)
+                if chunk_finish_reason:
+                    finish_reason = str(chunk_finish_reason)
                 delta = getattr(choices[0], "delta", None)
                 if delta is None:
                     continue
@@ -1693,6 +1711,9 @@ class TripAgent:
             ]
         else:
             # 兼容单元测试中直接返回非流式对象的 Mock
+            choice_finish = getattr(response.choices[0], "finish_reason", None)
+            if choice_finish:
+                finish_reason = str(choice_finish)
             msg = response.choices[0].message
             raw_content = self._sanitize_secrets(getattr(msg, "content", "") or "")
             if raw_content:
@@ -1724,6 +1745,7 @@ class TripAgent:
                         },
                     )
 
+        self._last_finish_reason = finish_reason
         duration_sec = time.perf_counter() - t0
         content_text = "".join(content_chunks)
 
@@ -2261,6 +2283,7 @@ class TripAgent:
         is_revision = bool(clean_prev_plan)
 
         overall_start = time.perf_counter()
+        self._last_finish_reason = None
         llm_duration_total = 0.0
         tool_duration_total = 0.0
         trace: list[dict[str, Any]] = []
@@ -2359,6 +2382,7 @@ class TripAgent:
                             inherited_verified_places=inherited_verified_places,
                             personal_map_items=latest_personal_map_items,
                             city_hint=detected_city,
+                            truncated=(self._last_finish_reason == "length"),
                             on_event=on_event,
                         )
 
@@ -2620,6 +2644,7 @@ class TripAgent:
                     inherited_verified_places=inherited_verified_places,
                     personal_map_items=latest_personal_map_items,
                     city_hint=detected_city,
+                    truncated=(self._last_finish_reason == "length"),
                     on_event=on_event,
                 )
 
@@ -2660,6 +2685,7 @@ class TripAgent:
         inherited_verified_places: set[str] | None = None,
         personal_map_items: list[tuple[str, str]] | None = None,
         city_hint: str = "",
+        truncated: bool = False,
         on_event: EventCallback | None = None,
     ) -> dict[str, Any]:
         """整理最终输出、程序化计算地点高德核验状态、过滤正文 amapuri:// 链接并发送 `final` 事件。"""
@@ -2715,6 +2741,7 @@ class TripAgent:
             "thinking_mode": self.thinking_mode,
             "amap_uri": amap_uri,
             "place_verifications": place_verifications,
+            "truncated": bool(truncated),
         }
         await self._emit_event(
             on_event,
