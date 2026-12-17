@@ -52,3 +52,12 @@ def test_lujiazui_binjiang_park_merge_behavior_preserved() -> None:
         city_hint="上海",
     )
     assert verifications == [{"name": "陆家嘴滨江公园", "verified": True}]
+
+
+def test_action_verb_before_place_name_is_stripped() -> None:
+    verifications = build_place_verifications(
+        answer_markdown="- 14:00 移步浙江省科技馆，体验互动展项",
+        verified_amap_names={"浙江省科技馆"},
+        city_hint="杭州",
+    )
+    assert verifications == [{"name": "浙江省科技馆", "verified": True}]
