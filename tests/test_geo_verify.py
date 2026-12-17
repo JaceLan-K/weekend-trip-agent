@@ -1,6 +1,10 @@
 import pytest
 
-from backend.agent import COARSE_GEO_LEVELS, TripAgent
+from backend.agent import VERIFIED_GEO_LEVELS, TripAgent
+
+
+def test_verified_geo_levels_whitelist_constant() -> None:
+    assert VERIFIED_GEO_LEVELS == frozenset({"兴趣点"})
 
 
 def test_maps_geo_city_level_is_not_verified() -> None:
@@ -24,8 +28,11 @@ def test_maps_geo_city_level_is_not_verified() -> None:
     assert verified_names == set()
 
 
-@pytest.mark.parametrize("level", sorted(COARSE_GEO_LEVELS))
-def test_maps_geo_all_coarse_levels_ignored(level: str) -> None:
+@pytest.mark.parametrize(
+    "level",
+    ["国家", "省", "市", "区县", "道路", "热点商圈", "乡镇", "住宅区", "未知"],
+)
+def test_maps_geo_non_whitelist_levels_ignored(level: str) -> None:
     mcp_result = {
         "is_error": False,
         "data": {
@@ -56,6 +63,8 @@ def test_maps_geo_poi_level_is_verified() -> None:
                     "city": "杭州市",
                     "level": "兴趣点",
                     "location": "120.135458,30.213353",
+                    "building": "杭州动物园综合楼",
+                    "neighborhood": "虎跑社区",
                 }
             ]
         },
@@ -65,7 +74,7 @@ def test_maps_geo_poi_level_is_verified() -> None:
         {"address": "杭州动物园"},
         mcp_result,
     )
-    assert "杭州动物园" in verified_names
+    assert verified_names == {"杭州动物园", "杭州动物园综合楼", "虎跑社区"}
 
 
 def test_maps_geo_missing_level_only_keeps_building_and_neighborhood() -> None:

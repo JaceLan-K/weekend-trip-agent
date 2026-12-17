@@ -373,8 +373,8 @@ GENERIC_PLACE_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
-# maps_geo 粗粒度行政区级别（命中时不把查询地址/建筑/社区当作已核实地点）
-COARSE_GEO_LEVELS: frozenset[str] = frozenset({"国家", "省", "市", "区县"})
+# maps_geo 允许记为已核实的精细级别白名单（仅白名单级别放行查询地址；无 level 时仅保留 building/neighborhood）
+VERIFIED_GEO_LEVELS: frozenset[str] = frozenset({"兴趣点"})
 
 # 前缀对齐允许的后缀白名单与分馆后缀正则（避免编造分店/二期乐园绕过核验）
 ALLOWED_PREFIX_MATCH_SUFFIXES: frozenset[str] = frozenset(
@@ -1933,7 +1933,7 @@ class TripAgent:
                 if d_id:
                     verified_poi_ids.add(d_id)
 
-            # 3) maps_geo 地理编码成功返回坐标时，仅在非粗粒度行政级别下记录所核实的地址名
+            # 3) maps_geo 地理编码成功返回坐标时，仅在 level 命中精细白名单时记录所核实的地址名
             geo_list = data.get("results") or data.get("geocodes")
             if (
                 isinstance(geo_list, list)
@@ -1942,15 +1942,15 @@ class TripAgent:
                 and geo_list[0].get("location")
             ):
                 geo_level = str(geo_list[0].get("level") or "").strip()
-                if geo_level not in COARSE_GEO_LEVELS:
-                    if geo_level:
+                if geo_level in VERIFIED_GEO_LEVELS or not geo_level:
+                    if geo_level in VERIFIED_GEO_LEVELS:
                         queried_addr = str(parsed_args.get("address") or "").strip()
                         if queried_addr:
                             verified_names.add(queried_addr)
                     for g_item in geo_list[:2]:
                         if isinstance(g_item, dict):
                             item_level = str(g_item.get("level") or "").strip()
-                            if item_level in COARSE_GEO_LEVELS:
+                            if item_level and item_level not in VERIFIED_GEO_LEVELS:
                                 continue
                             for key in ("building", "neighborhood"):
                                 val = g_item.get(key)
