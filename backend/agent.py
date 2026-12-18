@@ -285,7 +285,10 @@ _TWO_CHAR_SCENIC_WRAPPER_RE = re.compile(
     r"|风景名胜区|旅游风景区|风景区|旅游区|景区|旅游度假区|度假区"
     r"|古镇|古城|历史文化街区|历史街区|博物院)$"
 )
-_PURE_ADMIN_RE = re.compile(r"^[\u4e00-\u9fa5]{1,4}(?:省|市|区|县)$")
+_PURE_ADMIN_RE = re.compile(
+    r"^(?![\u4e00-\u9fa5]+(?:风景名胜区|风景区|旅游区|景区|度假区|历史街区|街区|保护区|游览区|园区|馆区)$)"
+    r"[\u4e00-\u9fa5]{1,4}(?:省|市|区|县)$"
+)
 
 _PLACE_CLAUSE_SPLIT_RE = re.compile(
     r"[，。；：！？、,.;:!?\s|｜/／+＋()（）【】\[\]「」『』《》“”\"'*#—–\-→➔➜]+"
@@ -306,7 +309,7 @@ _VENUE_SUFFIX_EXTRACT_RE = re.compile(
     r"(?:国家森林公园|国家湿地公园|国家考古遗址公园|国家地质公园|森林公园|湿地公园|遗址公园|地质公园|郊野公园"
     r"|野生动物世界|野生动物园|动物园|植物园|极地海洋公园|海洋馆|水族馆"
     r"|自然博物院|自然博物馆|科技馆|博物院|博物馆|美术馆|天文馆|纪念馆|展览馆|文化馆|图书馆|少年宫"
-    r"|主题乐园|儿童乐园|游乐园|风景名胜区|风景区|旅游度假区|度假区"
+    r"|主题乐园|儿童乐园|游乐园|风景名胜区|风景区|旅游度假区|度假区|旅游区|景区"
     r"|历史文化街区|历史街区|古镇|古城|公园|书院|大剧院|音乐厅|寺|庙|塔|阁)"
     r"(?:总馆|本馆|新馆|分馆|馆区)?)"
 )
@@ -866,7 +869,7 @@ def build_place_verifications(
     for stripped_line in schedule_lines_no_parens:
         # C1: 显式站点标题，如 "### 第一站：杭州动物园" 或 "### 上午 9:30–12:00 ｜ 杭州少年儿童公园"
         station_hdr = re.match(
-            r"^#{2,4}\s*(?:(?:第[一二三四五六1-6]站|上午|中午|下午|傍晚|晚上)(?:\s*\d{1,2}:\d{2}(?:\s*[-~～–—至]\s*\d{1,2}:\d{2})?)?|\d{1,2}:\d{2}(?:\s*[-~～–—至]\s*\d{1,2}:\d{2})?)\s*[：:|｜\s]+\s*([^\n|｜—–\-]{2,18})",
+            r"^#{2,4}\s*[^\u4e00-\u9fa5A-Za-z0-9\n]{0,6}(?:(?:第[一二三四五六1-6]站|上午|中午|下午|傍晚|晚上)(?:\s*\d{1,2}:\d{2}(?:\s*[-~～–—至]\s*\d{1,2}:\d{2})?)?|\d{1,2}:\d{2}(?:\s*[-~～–—至]\s*\d{1,2}:\d{2})?)\s*\*{0,2}\s*[：:|｜\s]+\s*([^\n|｜—–\-]{2,18})",
             stripped_line,
         )
         if station_hdr:
@@ -880,7 +883,7 @@ def build_place_verifications(
 
         # C1b: 显式加粗时间轴列表项，如 "- **14:00 - 16:30｜断桥残雪**：漫步赏景"
         bullet_slot = re.match(
-            r"^[-*•]\s*\*{2}(?:\d{1,2}:\d{2}(?:\s*[-~～–—至]\s*\d{1,2}:\d{2})?|上午|中午|下午|傍晚|晚上)\s*[|｜：:]\s*([^*（(【\n]{2,16})\*{2}",
+            r"^[-*•]\s*\*{2}(?:(?:第[一二三四五六1-6]站|上午|中午|下午|傍晚|晚上)(?:\s*\d{1,2}:\d{2}(?:\s*[-~～–—至]\s*\d{1,2}:\d{2})?)?|\d{1,2}:\d{2}(?:\s*[-~～–—至]\s*\d{1,2}:\d{2})?)\s*[|｜：:]\s*([^*（(【\n]{2,16})\*{2}",
             stripped_line,
         )
         if bullet_slot:
@@ -895,21 +898,31 @@ def build_place_verifications(
         # C2: 按短语切分后匹配明确景点后缀（已排除广场、地铁站、火车站及贴士建议句）
         for chunk in _PLACE_CLAUSE_SPLIT_RE.split(stripped_line):
             token = chunk.strip()
-            if len(token) < 3:
+            if len(token) < 2:
                 continue
             token = _LEADING_PREP_TIME_RE.sub("", token).strip()
-            if len(token) < 3:
+            if len(token) < 2:
                 continue
-            m_venue = _VENUE_SUFFIX_EXTRACT_RE.match(token)
-            if not m_venue:
+            m_venue = _VENUE_SUFFIX_EXTRACT_RE.match(token) if len(token) >= 3 else None
+            if m_venue:
+                venue_name = _clean_display_place_name(m_venue.group(1))
+                venue_name = _LEADING_PREP_TIME_RE.sub("", venue_name).strip()
+                if (
+                    _is_valid_place_candidate(venue_name)
+                    and not _NON_PROPER_CLAUSE_WORDS_RE.search(venue_name)
+                ):
+                    raw_candidates.append((_locate_pos(venue_name), venue_name))
                 continue
-            venue_name = _clean_display_place_name(m_venue.group(1))
-            venue_name = _LEADING_PREP_TIME_RE.sub("", venue_name).strip()
+            exact_cand = _clean_display_place_name(token)
+            exact_cand = _LEADING_PREP_TIME_RE.sub("", exact_cand).strip()
             if (
-                _is_valid_place_candidate(venue_name)
-                and not _NON_PROPER_CLAUSE_WORDS_RE.search(venue_name)
+                _is_valid_place_candidate(exact_cand)
+                and not _NON_PROPER_CLAUSE_WORDS_RE.search(exact_cand)
+                and is_place_verified_by_amap(
+                    exact_cand, verified_amap_names, city_hint=city_hint
+                )
             ):
-                raw_candidates.append((_locate_pos(venue_name), venue_name))
+                raw_candidates.append((_locate_pos(exact_cand), exact_cand))
 
     # 4) 按行程正文出现顺序排序并合并同名地点的简称与全称：
     #    保留更完整的名称，只要其中一个已核实，合并后即标为 verified=True

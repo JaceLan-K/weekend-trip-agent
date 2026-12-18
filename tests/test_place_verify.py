@@ -132,3 +132,84 @@ def test_distinct_places_not_merged_by_new_rules() -> None:
         {"name": "杭州动物园", "verified": True},
         {"name": "杭州野生动物世界", "verified": True},
     ]
+
+
+def test_xihu_and_xihu_museum_coexist_all_forms() -> None:
+    # 1) 正文并存：直接写“西湖”或详情名为“杭州西湖风景名胜区”，两个地点都必须保留
+    for verified_set in (
+        {"西湖", "西湖博物馆"},
+        {"杭州西湖风景名胜区", "杭州西湖博物馆总馆"},
+    ):
+        res_prose = build_place_verifications(
+            answer_markdown="上午游览西湖，下午参观西湖博物馆",
+            verified_amap_names=verified_set,
+            city_hint="杭州",
+        )
+        assert res_prose == [
+            {"name": "西湖", "verified": True},
+            {"name": "西湖博物馆", "verified": True},
+        ]
+
+    # 2) 景区全称并存（含地图站点）：不得被行政区划正则误当作“西湖区”丢弃
+    for phrase in ("西湖风景区", "西湖景区"):
+        res_scenic = build_place_verifications(
+            answer_markdown=f"上午去{phrase}，下午去西湖博物馆",
+            verified_amap_names={phrase, "西湖博物馆"},
+            city_hint="杭州",
+        )
+        assert res_scenic == [
+            {"name": phrase, "verified": True},
+            {"name": "西湖博物馆", "verified": True},
+        ]
+
+        res_stations = build_place_verifications(
+            answer_markdown="",
+            verified_amap_names={phrase, "西湖博物馆"},
+            personal_map_stations=[phrase, "西湖博物馆"],
+            city_hint="杭州",
+        )
+        assert res_stations == [
+            {"name": phrase, "verified": True},
+            {"name": "西湖博物馆", "verified": True},
+        ]
+
+    # 3) 标题与加粗时间轴变体
+    res_bold_heading = build_place_verifications(
+        answer_markdown="### **上午：西湖**\n### **下午：西湖博物馆**",
+        verified_amap_names={"西湖", "西湖博物馆"},
+        city_hint="杭州",
+    )
+    assert res_bold_heading == [
+        {"name": "西湖", "verified": True},
+        {"name": "西湖博物馆", "verified": True},
+    ]
+
+    res_bold_bullet = build_place_verifications(
+        answer_markdown=(
+            "- **上午 09:30 - 11:30｜西湖**：环湖漫步\n"
+            "- **下午 14:00 - 16:00｜西湖博物馆**：看展"
+        ),
+        verified_amap_names={"西湖", "西湖博物馆"},
+        city_hint="杭州",
+    )
+    assert res_bold_bullet == [
+        {"name": "西湖", "verified": True},
+        {"name": "西湖博物馆", "verified": True},
+    ]
+
+    # 4) 防回归负向断言：仅提到“西湖博物馆”时绝不误抽“西湖”；纯行政区“西湖区”仍应过滤
+    res_only_museum = build_place_verifications(
+        answer_markdown="下午参观西湖博物馆",
+        verified_amap_names={"西湖", "西湖博物馆"},
+        city_hint="杭州",
+    )
+    assert res_only_museum == [{"name": "西湖博物馆", "verified": True}]
+
+    res_admin_district = build_place_verifications(
+        answer_markdown="行程位于西湖区，下午参观西湖博物馆",
+        verified_amap_names={"西湖", "西湖博物馆"},
+        personal_map_stations=["西湖区", "西湖博物馆"],
+        city_hint="杭州",
+    )
+    assert res_admin_district == [{"name": "西湖博物馆", "verified": True}]
+
